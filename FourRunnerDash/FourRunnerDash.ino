@@ -30,7 +30,7 @@
 
 #include <esp_arduino_version.h>
 #include <BluetoothSerial.h>
-#include <ELMduino.h>
+#include "src/ELMduino/ELMduino.h"   // ELMduino 3.4.1 with two crash fixes (src/ELMduino/ELMduino.cpp)
 #include <Arduino_GFX_Library.h>
 #include <SPI.h>
 #include <XPT2046_Touchscreen.h>

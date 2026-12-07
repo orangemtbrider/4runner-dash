@@ -31,7 +31,7 @@ for p in $PROFILES; do
 done
 [[ -z "$QUICK" ]] && run 4runner_3rdgen_auto drive52 drive --days 52    # crosses the 49.7-day millis() wrap
 # Summary
-KNOWN=("elmcrash")
+KNOWN=()
 bad=0
 for f in "$R"/*.txt; do
   n="${f:t:r}"

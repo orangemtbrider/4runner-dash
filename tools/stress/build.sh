@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Builds the stress harness for one vehicle profile: the sketch's real code, the
-# real ELMduino library and the real GFX library, compiled for the Mac with
+# sketch's copy of the ELMduino library and the real GFX library, compiled for the Mac with
 # AddressSanitizer + UndefinedBehaviorSanitizer (memory errors and bad maths stop
 # the run with a report). Bluetooth, the adapter, touch and flash are fakes the
 # harness controls (tools/stress/stubs). Nothing here goes onto the board.
@@ -18,9 +18,8 @@ SKETCH="$ROOT/FourRunnerDash"
 [[ -f "$SKETCH/profiles/$PROFILE.h" ]] || { echo "no profile $PROFILE"; exit 1; }
 LIBS=~/.arduino-fourrunner/user/libraries
 GFX=$(find $LIBS -maxdepth 1 -name 'GFX_Library_for_Arduino' | head -1)/src
-ELM=$(find $LIBS -maxdepth 1 -iname 'ELMduino' | head -1)/src
-[[ -f "$GFX/Arduino_GFX.cpp" && -f "$ELM/ELMduino.cpp" ]] || { echo "GFX or ELMduino library not found"; exit 1; }
-INC=(-I "$HERE/stubs" -I "$ELM" -I "$GFX")
+[[ -f "$GFX/Arduino_GFX.cpp" ]] || { echo "GFX library not found"; exit 1; }
+INC=(-I "$HERE/stubs" -I "$GFX")
 SAN=()
 [[ "$MODE" == plain ]] || SAN=(-fsanitize=address,undefined,float-divide-by-zero -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
 CXX=(c++ -std=c++17 -O1 -w)
@@ -47,7 +46,8 @@ EOF
   | grep -v '^#line' > "$B/sketch.cpp"
 cp "$HERE/stress.cpp" "$B/"
 "${CXX[@]}" "${SAN[@]}" "${INC[@]}" -I "$B/FourRunnerDash" -I "$B" -DPROFILE_NAME_SHORT="\"$PROFILE\"" -c "$B/stress.cpp" -o "$B/stress.o"
-"${CXX[@]}" "${SAN[@]}" "${INC[@]}" -c "$ELM/ELMduino.cpp" -o "$B/ELMduino.o"
+# ELMduino: the sketch's own patched copy (FourRunnerDash/src/ELMduino), as on the board
+"${CXX[@]}" "${SAN[@]}" "${INC[@]}" -c "$B/FourRunnerDash/src/ELMduino/ELMduino.cpp" -o "$B/ELMduino.o"
 OUT="$HERE/build/stress_$PROFILE"
 [[ "$MODE" == plain ]] && OUT="${OUT}_plain"
 c++ "${SAN[@]}" -o "$B/stress.new" "$B/stress.o" "$B/ELMduino.o" "$LIB"/*.o
