@@ -72,8 +72,16 @@ uint8_t OBD_MAC[6] = {0x00, 0x1D, 0xA5, 0x00, 0x00, 0x00};
 #define DISPLAY_ROTATION   1           // 1 = landscape, USB port on the right; 3 = flipped
 
 // Startup animation: chrome emblem + "4RUNNER" (~3.3 s) at power-on.
-// Set false to go straight to the "Starting..." screen. Never runs after a freeze restart.
-#define BOOT_ANIMATION     true
+// Off by default: the emblem is a personal touch modelled on a car maker's badge.
+// To turn it on for your own dash, create local_config.h in this folder with
+//   #define BOOT_ANIMATION true
+// (local_config.h is not shared). Never runs after a freeze restart.
+#if __has_include("local_config.h")
+#include "local_config.h"
+#endif
+#ifndef BOOT_ANIMATION
+#define BOOT_ANIMATION     false
+#endif
 
 // Touch calibration (raw XPT2046 readings at screen edges)
 #define TOUCH_X_MIN        200

@@ -166,7 +166,7 @@ That tells you whether it happened cold or warm, at idle or on the highway, whic
 
 ## Startup animation
 At power-on the dash plays a ~3.3 s intro: a chrome emblem spins in and settles face-on, "4RUNNER" wipes in underneath in slanted chrome letters, and a shine sweeps across. Then it goes to the usual "Starting..." screen. It's drawn live from maths, with no stored pictures. The emblem is a hand-drawn approximation and the letters are original shapes, for this personal dash only.
-- To turn it off, set `BOOT_ANIMATION false` at the top of the sketch and upload again.
+- It's **off by default**. To turn it on for your own dash, create a file `local_config.h` in the `FourRunnerDash` folder containing `#define BOOT_ANIMATION true`, then upload again. Delete the file (or set it to `false`) to turn it off.
 - It never plays after a freeze restart, so the "Restarted after a freeze" message shows straight away.
 - Preview it on the Mac without the board: `tools/boot_preview.sh` writes `tools/preview_out/boot_animation.gif` from the sketch's own code.
 - The connection screens use the same chrome "4RUNNER" lettering as their title, with **DASH** underneath (`title_screen.png` in the same preview folder).

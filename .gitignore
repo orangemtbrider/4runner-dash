@@ -12,3 +12,6 @@ tools/look/backups/
 
 # macOS
 .DS_Store
+
+# Personal per-dash settings
+FourRunnerDash/local_config.h
