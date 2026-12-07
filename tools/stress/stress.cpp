@@ -1,0 +1,901 @@
+// Stress harness: runs the dash's real setup() and loop() on the Mac against a
+// fake truck, a fake ELM327 adapter (the real ELMduino library parses its
+// replies), fake Bluetooth, a fake touch screen and fake flash, on a simulated
+// clock. Each scenario attacks one kind of long-term failure and checks the
+// dash's state as it runs. build.sh compiles it once per vehicle profile.
+//
+//   stress_PROFILE SCENARIO [options]
+//     drive    --days N         daily driving, key off/on, parked nights
+//     fuzz     --loops N        adapter answers garbage / truncated / huge / errors
+//     churn    --cycles N       Bluetooth drops, adapter unplugged, slow or silent adapter
+//     touch    --minutes N      random tap storm on every page while driving
+//     rollover                  drives across the millis() wrap (49.7 days)
+//     values                   alarm hysteresis, trend, fuel economy edge cases
+//     nvs      --case N         start-up with missing / wrong / nonsense saved values
+//     render   OUTDIR           extreme values on every page, saved as PPM
+//   common: --seed N  --start-ms N (clock at power-on)  --log FILE (serial output)
+// Prints one RESULT line per check: PASS, FAIL (with the first example) or INFO.
+#include "sketch.cpp"
+#include <deque>
+#include <map>
+#include <random>
+#include <vector>
+#include <functional>
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define STRESS_ASAN 1
+#endif
+#endif
+#ifndef STRESS_ASAN
+#include <malloc/malloc.h>
+#endif
+
+uint16_t sim::fb[240][320];
+
+// =====================================================================
+//  Simulated board
+// =====================================================================
+uint64_t simUs = 0;
+static uint32_t clockOffsetMs = 100000;
+uint32_t millis() { return (uint32_t)(simUs / 1000) + clockOffsetMs; }
+void delay(uint32_t ms) { simUs += (uint64_t)ms * 1000; }
+static uint32_t nowMs() { return (uint32_t)(simUs / 1000); }   // harness time, never wraps in a run
+static double nowS() { return simUs / 1e6; }
+
+static int ldrValue = 50;
+int analogRead(int) { return ldrValue; }
+
+static long beeps = 0, critBeeps = 0, chirps = 0;
+static std::vector<double> chirpTimes;
+void tone(int, int freq, int) {
+  beeps++;
+  if (freq == 2600) critBeeps++;
+  if (freq == 2000) { chirps++; chirpTimes.push_back(nowS()); }
+}
+static int ledDuty[3] = { 255, 255, 255 }, backlight = 255;
+void ledcWrite(int pin, int duty) {
+  if (pin == LED_R) ledDuty[0] = duty; else if (pin == LED_G) ledDuty[1] = duty;
+  else if (pin == LED_B) ledDuty[2] = duty; else if (pin == TFT_BL) backlight = duty;
+}
+
+static FILE *serialLog = nullptr;
+static std::deque<char> serialIn;
+HardwareSerialStub Serial;
+size_t HardwareSerialStub::write(uint8_t c) { if (serialLog) fputc(c, serialLog); return 1; }
+int HardwareSerialStub::printf(const char *fmt, ...) {
+  char b[512]; va_list ap; va_start(ap, fmt); int n = vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+  if (serialLog) fputs(b, serialLog);
+  return n;
+}
+int HardwareSerialStub::available() { return (int)serialIn.size(); }
+int HardwareSerialStub::read() { if (serialIn.empty()) return -1; char c = serialIn.front(); serialIn.pop_front(); return c; }
+
+NvsStore nvs;
+bool simTouchOn = false;
+int simTouchRawX = 0, simTouchRawY = 0;
+esp_reset_reason_t simResetReason = ESP_RST_POWERON;
+
+uint32_t simWdtTimeoutMs = 5000;
+static uint64_t lastFeedUs = 0, worstFeedGapUs = 0;
+static double worstFeedAt = 0;
+static long wdtTrips = 0;
+void simWdtFeed() {
+  uint64_t gap = simUs - lastFeedUs;
+  if (gap > worstFeedGapUs) { worstFeedGapUs = gap; worstFeedAt = nowS(); }
+  if (gap > (uint64_t)simWdtTimeoutMs * 1000) wdtTrips++;
+  lastFeedUs = simUs;
+}
+
+// ---- heap (plain build only; ASan has its own allocator) ----
+#ifndef STRESS_ASAN
+static long long heapLive = 0, heapPeak = 0, heapAllocs = 0;
+void *operator new(size_t n) {
+  void *p = malloc(n ? n : 1);
+  if (!p) abort();
+  heapLive += malloc_size(p); heapAllocs++;
+  if (heapLive > heapPeak) heapPeak = heapLive;
+  return p;
+}
+void operator delete(void *p) noexcept { if (p) { heapLive -= malloc_size(p); free(p); } }
+void operator delete(void *p, size_t) noexcept { operator delete(p); }
+void *operator new[](size_t n) { return operator new(n); }
+void operator delete[](void *p) noexcept { operator delete(p); }
+void operator delete[](void *p, size_t) noexcept { operator delete(p); }
+#endif
+
+// =====================================================================
+//  Results
+// =====================================================================
+struct Check { long fails = 0; std::string first; double firstAt = -1; };
+static std::map<std::string, Check> checks;
+static std::vector<std::string> infos;
+static void fail(const std::string &name, const std::string &detail) {
+  Check &c = checks[name];
+  if (c.fails++ == 0) { c.first = detail; c.firstAt = nowS(); }
+}
+static void pass(const std::string &name) { checks[name]; }
+static void info(const std::string &s) { infos.push_back(s); }
+static std::string fmt(const char *f, ...) {
+  char b[1024]; va_list ap; va_start(ap, f); vsnprintf(b, sizeof b, f, ap); va_end(ap); return b;
+}
+
+// =====================================================================
+//  Fake truck
+// =====================================================================
+static const bool TRUCK_CAN = (TRANS_SOURCE == TRANS_TOYOTA_EXT);   // GX470 / 4th gen: 2005+ CAN
+struct Truck {
+  bool keyOn = true, engineOn = true;
+  bool hasB4 = (TRANS_SOURCE == TRANS_PID_B4) || (TRANS_SOURCE == TRANS_TOYOTA_EXT && !TRUCK_CAN);
+  bool hasExt = TRUCK_CAN;
+  bool hasMaf = true;
+  bool bank2 = true;
+  double keyOnAt = 0;
+  float ambient = 10;
+  // Overrides for the values scenario: NAN = use the drive model
+  std::map<int, float> force;
+  std::vector<std::pair<std::string, std::string>> codes03 = { { "P0420", "0420" } };
+};
+static Truck truck;
+static std::mt19937 rng(1);
+static float urand(float a, float b) { return std::uniform_real_distribution<float>(a, b)(rng); }
+static int irand(int a, int b) { return std::uniform_int_distribution<int>(a, b)(rng); }
+
+static float wob(int k, double t) { return (float)(0.6 * sin(t * (0.13 + k * 0.037) + k) + 0.4 * sin(t * (0.31 + k * 0.023) + 2 * k)); }
+// Engine and trans values d seconds after the key went on
+static float model(int id, double d) {
+  auto f = truck.force.find(id);
+  if (f != truck.force.end()) return f->second;
+  bool run = truck.engineOn;
+  double cyc = fmod(d, 1800);                                  // 30-minute pattern
+  bool idle = cyc < 60 || (cyc > 900 && cyc < 960);
+  bool climb = cyc > 1200 && cyc < 1500;                       // a long grade every half hour
+  float speed = !run || idle ? 0 : (climb ? 70 : 95) + 8 * wob(1, d);
+  float rpm = !run ? 0 : idle ? 700 + 20 * wob(2, d) : (climb ? 2900 : 2000) + 200 * wob(3, d);
+  float load = !run ? 0 : idle ? 20 : (climb ? 72 : 35) + 6 * wob(4, d);
+  float warm = (float)(1 - exp(-d / 600));
+  float coolant = truck.ambient + (88 - truck.ambient) * warm + (climb ? 4 : 0);
+  float trans = truck.ambient + (85 - truck.ambient) * warm + (climb ? 20 * (float)((cyc - 1200) / 300) : 0);
+  switch (id) {
+    case P_TRANS:   return trans + 0.6f * wob(6, d);
+    case P_TRANS2:  return trans + 6 + 0.6f * wob(7, d);
+    case P_COOLANT: return coolant + 0.4f * wob(8, d);
+    case P_RPM:     return std::max(0.0f, rpm);
+    case P_SPEED:   return std::max(0.0f, speed);
+    case P_VOLTS:   return run ? 14.1f + 0.1f * wob(9, d) : 12.5f;
+    case P_IAT:     return truck.ambient + 10 * warm;
+    case P_STFT1: case P_STFT2: return 1.5f + 3 * wob(id, d);
+    case P_LTFT1: case P_LTFT2: return 3 + 0.5f * wob(id, d * 0.1);
+    case P_TPS:     return idle ? 14 : 20 + load / 3;
+    case P_LOAD:    return load;
+    case P_MAF:     return run ? 2 + rpm * load / 100 * 0.035f : 0;
+  }
+  return 0;
+}
+
+// =====================================================================
+//  Fake adapter (an ELM327 behind Bluetooth)
+// =====================================================================
+enum AdMode { AD_NORMAL, AD_FUZZ, AD_SILENT, AD_SLOW };
+struct Adapter {
+  bool powered = true, inRange = true;
+  std::string addr = "aa:bb:cc:11:22:33", name = "OBDII";
+  AdMode mode = AD_NORMAL;
+  int fuzzPct = 0;                      // AD_FUZZ: % of replies replaced with junk
+  bool linked = false;                  // Bluetooth link up
+  std::string rx;                       // command being typed
+  struct Out { uint64_t at; char c; };
+  std::deque<Out> out;
+  std::string header = "7DF";
+  bool spaces = true;
+  long cmds = 0;
+  std::map<std::string, long> cmdCount;
+};
+static Adapter ad;
+static std::vector<std::string> extraDevices = { "FM-TRANSMITTER" };   // other things in range
+
+// ---- the read-only rule: every command the dash sends is checked ----
+struct TapRec { double t; int page, x, y; };
+static std::vector<TapRec> tapLog;
+static bool clearWasConfirmed() {
+  // Mode 04 is allowed only after two separate taps on the CODES page's right
+  // button, the second >= CONFIRM_GAP_MS and <= 5 s after the first, recently.
+  int btnTop = SCREEN_H - NAV_H - 40 - BTN_TOUCH_PAD, navTop = SCREEN_H - NAV_H - 3;
+  double t = nowS();
+  for (int j = (int)tapLog.size() - 1; j >= 0; j--) {
+    const TapRec &b = tapLog[j];
+    if (t - b.t > 60) break;
+    if (b.page != PAGE_CODES || b.x < SCREEN_W / 2 || b.y < btnTop || b.y >= navTop) continue;
+    for (int i = j - 1; i >= 0; i--) {
+      const TapRec &a = tapLog[i];
+      if (b.t - a.t > 5.0) break;
+      if (a.page == PAGE_CODES && a.x >= SCREEN_W / 2 && a.y >= btnTop && a.y < navTop &&
+          b.t - a.t >= CONFIRM_GAP_MS / 1000.0) return true;
+    }
+  }
+  return false;
+}
+static void checkCommand(const std::string &c) {
+  bool hex = !c.empty() && c.find_first_not_of("0123456789ABCDEF") == std::string::npos;
+  std::string k = "read-only: every command is an allowed read";
+  if (c.rfind("AT", 0) == 0) {
+    // Adapter settings only; nothing reaches the truck. ATMA (monitor all) would flood the link.
+    if (c == "ATMA") fail(k, "sent ATMA");
+    return;
+  }
+  if (!hex) { fail(k, "non-hex command '" + c + "'"); return; }
+  std::string mode = c.substr(0, 2);
+  if (mode == "01" || mode == "02" || mode == "03" || mode == "07") {
+    if (c.rfind("01B4", 0) == 0 && TRANS_SOURCE == TRANS_NONE) fail("profile: no-trans profile never asks for trans temp", "sent " + c);
+    return;
+  }
+  if (c == "04") {
+    if (!clearWasConfirmed()) fail("read-only: mode 04 only after the two-tap confirm", fmt("04 sent at %.1f s without a confirm", nowS()));
+    return;
+  }
+  if (c == "21D9") {
+    if (TRANS_SOURCE != TRANS_TOYOTA_EXT) fail("profile: 21D9 only on TOYOTA_EXT profiles", "sent 21D9");
+    else if (!TRUCK_CAN) fail("profile: 21D9 only on CAN trucks", "sent 21D9 on K-line");
+    if (ad.header != "7E0") fail("protocol: 21D9 sent with header 7E0", "header was " + ad.header);
+    return;
+  }
+  fail(k, "sent '" + c + "'");
+}
+
+static bool avoidElmColonCrash = true;
+static std::string injectOnce;
+static std::string hex2(int v) { char b[4]; snprintf(b, sizeof b, "%02X", v & 0xFF); return b; }
+static int clampi(float v, int lo, int hi) { return (int)std::max((float)lo, std::min((float)hi, roundf(v))); }
+
+// The adapter's text answer to one command (without the "\r\r>" prompt), "" = no answer
+static std::string answer(const std::string &c, int &latencyMs) {
+  double d = nowS() - truck.keyOnAt;
+  latencyMs = TRUCK_CAN ? irand(25, 70) : irand(90, 160);
+  auto sp = [&](const std::string &s) {               // ELM prints bytes with spaces unless ATS0
+    if (!ad.spaces) return s;
+    std::string o;
+    for (size_t i = 0; i < s.size(); i += 2) { if (i) o += ' '; o += s.substr(i, 2); }
+    return o;
+  };
+  if (c.rfind("AT", 0) == 0) {
+    latencyMs = irand(5, 30);
+    if (c == "ATZ" || c == "ATD") { latencyMs = 600; return c == "ATZ" ? "ELM327 v1.5" : "OK"; }
+    if (c == "ATS0") { ad.spaces = false; return "OK"; }
+    if (c == "ATS1") { ad.spaces = true; return "OK"; }
+    if (c == "ATRV") return fmt("%.1fV", model(P_VOLTS, d));
+    if (c == "ATDPN") return TRUCK_CAN ? "A6" : "A3";
+    if (c.rfind("ATSH", 0) == 0) { ad.header = c.substr(4); return "OK"; }
+    return "OK";
+  }
+  if (!truck.keyOn) {
+    latencyMs = TRUCK_CAN ? irand(80, 200) : irand(300, 4500);
+    if (TRUCK_CAN) return irand(0, 9) ? "NO DATA" : "CAN ERROR";
+    return irand(0, 3) ? "NO DATA" : "BUS INIT: ...ERROR";
+  }
+  if (c == "0100" || c == "01001") {
+    if (d < 6 && !TRUCK_CAN) latencyMs = 4800;        // K-line wake-up on the first request
+    uint32_t m = 0;
+    auto bit = [&](int pid) { m |= 1u << (32 - pid); };
+    bit(0x04); bit(0x05); bit(0x06); bit(0x07); if (truck.bank2) { bit(0x08); bit(0x09); }
+    bit(0x0C); bit(0x0D); bit(0x0F); if (truck.hasMaf) bit(0x10); bit(0x11); bit(0x20);
+    return sp("4100" + hex2(m >> 24) + hex2(m >> 16) + hex2(m >> 8) + hex2(m));
+  }
+  if (c == "0120" || c == "01201") return sp("412000000000");
+  if (c.rfind("01", 0) == 0 && c.size() >= 4) {
+    int pid = strtol(c.substr(2, 2).c_str(), nullptr, 16);
+    if (pid == 0xB4) {
+      if (!truck.hasB4) return "NO DATA";
+      return sp("41B4" + hex2(clampi(model(P_TRANS, d) + 40, 0, 255)));
+    }
+    int id = -1;
+    for (int i = 0; i < P_COUNT; i++) if (PID_CODE[i] == pid && pid) id = i;
+    if (id < 0 || (pid == 0x10 && !truck.hasMaf) || ((pid == 8 || pid == 9) && !truck.bank2)) return "NO DATA";
+    float v = model(id, d);
+    std::string h = "41" + hex2(pid);
+    switch (SPEC[id].fmt) {
+      case F_TEMP:  return sp(h + hex2(clampi(v + 40, 0, 255)));
+      case F_RPM:   { int r = clampi(v * 4, 0, 65535); return sp(h + hex2(r >> 8) + hex2(r)); }
+      case F_RAW:   return sp(h + hex2(clampi(v, 0, 255)));
+      case F_TRIM:  return sp(h + hex2(clampi(v * 128 / 100 + 128, 0, 255)));
+      case F_PCT:   return sp(h + hex2(clampi(v * 255 / 100, 0, 255)));
+      case F_MAF:   { int r = clampi(v * 100, 0, 65535); return sp(h + hex2(r >> 8) + hex2(r)); }
+      default:      return "NO DATA";
+    }
+  }
+  if (c == "21D9") {
+    if (!truck.hasExt || ad.header != "7E0") return "NO DATA";
+    auto raw = [&](float t) { return clampi((t + 40) * 1800 / 7, 1, 65535); };
+    int p = raw(model(P_TRANS, d)), q = raw(model(P_TRANS2, d));
+    std::vector<int> b = { 0x61, 0xD9, 0x10, 0x20, 0x30, 0x40, p >> 8, p & 255, q >> 8, q & 255, 0, 0, 0, 0, 0 };
+    std::string s = fmt("%03X", (int)b.size());
+    size_t i = 0;
+    for (int fr = 0; i < b.size(); fr++) {
+      s += fmt("\r%d:", fr);
+      for (int k = 0; k < (fr == 0 ? 6 : 7) && i < b.size(); k++) s += (ad.spaces ? " " : "") + hex2(b[i++]);
+    }
+    return s;
+  }
+  if (c == "03" || c == "07") {
+    std::string h = c == "03" ? "43" : "47", s = h;
+    int n = 0;
+    for (auto &cd : truck.codes03) { if (n == 3) break; s += cd.second; n++; }
+    while (n++ < 3) s += "0000";
+    return sp(s);
+  }
+  if (c == "04") return "44";
+  if (c.rfind("02", 0) == 0 && c.size() == 6) {
+    std::string pid = c.substr(2, 2);
+    if (pid == "02") return sp("420200" + (truck.codes03.empty() ? std::string("0000") : truck.codes03[0].second));
+    if (pid == "0C") return sp("420C00" + hex2(2150 * 4 >> 8) + hex2(2150 * 4));
+    if (pid == "05") return sp("42050080");
+    if (pid == "0D") return sp("420D0050");
+    if (pid == "04") return sp("42040060");
+    if (pid == "07") return sp("42070084");
+    return "NO DATA";
+  }
+  return "?";
+}
+
+// Junk an adapter or a noisy link could produce
+static std::string junk(const std::string &c, const std::string &good) {
+  static const char *canned[] = {
+    "NO DATA", "SEARCHING...", "SEARCHING...\rUNABLE TO CONNECT", "BUS INIT: ...ERROR", "STOPPED", "?", "",
+    "CAN ERROR", "BUFFER FULL", "<DATA ERROR", "<RX ERROR", "FB ERROR", "ACT ALERT", "LV RESET", "ERR94",
+    "7F 01 12", "7F0112", "41", "4105", "41 0C 1", "41 0C FF", "41B4", "41B400", "41B4FF", "41 B4 00 00",
+    "NAN", "NANV", "INFV", "-0V", "99999999V", "0.0V", "1e9V", ".V", "V", "12.6", "12..6V",
+    "0:", "1:", "0:61D9", "00F\r0:61D9", "001\r0:61", "FFF\r0:61D9000000\r1:00", "014\r0:61D900\r1:",
+    "61D9", "61D900000000FFFF", "61D90000000000000000", "61D9FFFFFFFFFFFFFFFFFF", "61D9000000000001",
+    "43", "4301", "43010", "430133", "4301330000", "4301330133013301330133", "47FFFFFFFFFFFF", "7F0311",
+    "44", "7F0422", "4400", "41054105410541054105", "410C\r410C0000", "ELM327 v1.5", "OK",
+  };
+  int k = irand(0, 9);
+  if (k <= 4) return canned[irand(0, (int)(sizeof canned / sizeof *canned) - 1)];
+  if (k == 5) {                                       // random bytes, including control chars and '>'
+    std::string s; int n = irand(1, 400);
+    for (int i = 0; i < n; i++) s += (char)irand(1, 255);
+    return s;
+  }
+  if (k == 6) return good.substr(0, good.empty() ? 0 : irand(0, (int)good.size() - 1));   // truncated
+  if (k == 7) { std::string s = good; while (s.size() < 600) s += good.empty() ? "4" : good; return s; }   // oversized
+  if (k == 8) {                                       // right header, random value bytes
+    std::string s = good.substr(0, std::min<size_t>(good.size(), 4));
+    int n = irand(0, 20); for (int i = 0; i < n; i++) s += hex2(irand(0, 255));
+    if (irand(0, 3) == 0) s += "F";                   // odd length
+    return s;
+  }
+  // multi-frame with odd counts and line markers
+  std::string s = fmt("%03X", irand(0, 0xFFF));
+  int fr = irand(0, 6);
+  for (int i = 0; i < fr; i++) { s += fmt("\r%X:", irand(0, 15)); int n = irand(0, 9); for (int j = 0; j < n; j++) s += hex2(irand(0, 255)); }
+  return s;
+}
+
+static std::string lastCmd, lastReply;
+static void queueOut(const std::string &s, int latencyMs, bool prompt = true) {
+  lastReply = s + (prompt ? "\r\r>" : "");
+  uint64_t t = simUs + (uint64_t)latencyMs * 1000;
+  for (char ch : s) ad.out.push_back({ t, ch });
+  if (prompt) { ad.out.push_back({ t, '\r' }); ad.out.push_back({ t, '\r' }); ad.out.push_back({ t, '>' }); }
+}
+
+void fakeBtWrite(uint8_t c) {
+  if (!ad.linked) return;
+  if (c != '\r') { if (ad.rx.size() < 200) ad.rx += (char)c; return; }
+  std::string cmd;
+  for (char ch : ad.rx) if (ch != ' ') cmd += (char)toupper((unsigned char)ch);
+  ad.rx.clear();
+  ad.cmds++; ad.cmdCount[cmd]++; lastCmd = cmd;
+  checkCommand(cmd);
+  ad.out.clear();                                    // a new command: the adapter drops what it was saying
+  if (ad.mode == AD_SILENT) return;
+  if (!injectOnce.empty() && cmd.rfind("01", 0) == 0) {
+    uint64_t t = simUs + 100000;
+    for (char ch : injectOnce) ad.out.push_back({ t, ch });
+    ad.out.push_back({ t, '>' });
+    injectOnce.clear();
+    return;
+  }
+  int lat; std::string a = answer(cmd, lat);
+  if (ad.mode == AD_SLOW) lat += irand(1000, 6000);
+  if (ad.mode == AD_FUZZ && irand(0, 99) < ad.fuzzPct && cmd.rfind("AT", 0) != 0) {
+    std::string j = junk(cmd, a);
+    int kind = irand(0, 9);
+    // Known ELMduino crash (finding E1, scenario elmcrash): a reply whose last line holds
+    // a ':' and no carriage return before '>'. Fuzzing steers round it so it can find more.
+    auto safe = [&](std::string x) {
+      if (!avoidElmColonCrash) return x;
+      for (size_t i = 0; i < x.size(); i++) if (x[i] == '>') x[i] = '.';
+      if (x.find(':') != std::string::npos) x += '\r';
+      return x;
+    };
+    if (kind == 0) { queueOut(safe(j), lat, false); return; }   // no prompt: the dash must time out
+    if (kind == 1) { queueOut(safe(j) + ">" + a, lat); return; } // early '>' then the real answer (late reply)
+    queueOut(safe(j), lat);
+    return;
+  }
+  queueOut(a, lat);
+}
+bool fakeBtConnected() { return ad.linked && ad.powered && ad.inRange; }
+int fakeBtAvailable() {
+  if (!fakeBtConnected()) { ad.out.clear(); simUs += 50; return 0; }
+  int n = 0;
+  for (auto &o : ad.out) { if (o.at > simUs) break; n++; }
+  if (!n) simUs += 50;                               // busy-waiting costs time
+  return n;
+}
+int fakeBtRead() {
+  if (!fakeBtConnected() || ad.out.empty() || ad.out.front().at > simUs) return -1;
+  char c = ad.out.front().c; ad.out.pop_front(); return (unsigned char)c;
+}
+void fakeBtDisconnect() { ad.linked = false; ad.out.clear(); ad.rx.clear(); }
+static BTScanResults scanRes;
+static long btConnects = 0, btConnectOk = 0;
+bool fakeBtConnect(const std::string &target, bool byAddress) {
+  btConnects++;
+  bool here = ad.powered && ad.inRange;
+  bool match = byAddress ? strcasecmp(target.c_str(), ad.addr.c_str()) == 0 : target == ad.name;
+  scanRes.devs.clear();
+  if (!byAddress) {                                  // a name search is a ~20 s inquiry
+    for (auto &n : extraDevices) scanRes.devs.push_back({ n, "11:22:33:44:55:66" });
+    if (here) scanRes.devs.push_back({ ad.name, ad.addr });
+  }
+  simUs += (uint64_t)(byAddress ? (here && match ? 2500 : 6000) : (here && match ? 9000 : 20000)) * 1000;
+  if (here && match) { ad.linked = true; ad.out.clear(); ad.rx.clear(); ad.header = "7DF"; ad.spaces = true; btConnectOk++; return true; }
+  return false;
+}
+BTScanResults *fakeBtScan() { return &scanRes; }
+
+// =====================================================================
+//  Touch
+// =====================================================================
+struct Tap { double t; int x, y; double hold; };
+static std::deque<Tap> taps;
+static void tapAt(double t, int x, int y, double hold = 0.12) { taps.push_back({ t, x, y, hold }); }
+static double tapUntil = -1;
+static void driveTouch() {
+  double t = nowS();
+  if (tapUntil >= 0 && t >= tapUntil) { simTouchOn = false; tapUntil = -1; }
+  if (tapUntil < 0 && !taps.empty() && taps.front().t <= t) {
+    Tap tp = taps.front(); taps.pop_front();
+    simTouchOn = true; tapUntil = t + tp.hold;
+    simTouchRawX = TOUCH_X_MIN + (int)((tp.x + 0.5) * (TOUCH_X_MAX - TOUCH_X_MIN) / SCREEN_W);
+    simTouchRawY = TOUCH_Y_MIN + (int)((tp.y + 0.5) * (TOUCH_Y_MAX - TOUCH_Y_MIN) / SCREEN_H);
+    tapLog.push_back({ t, (int)page, tp.x, tp.y });
+  }
+}
+
+// =====================================================================
+//  Invariants, checked while running
+// =====================================================================
+static bool badText(const String &s) {
+  std::string l = s.c_str();
+  for (auto &ch : l) ch = (char)tolower((unsigned char)ch);
+  return l.find("nan") != std::string::npos || l.find("inf") != std::string::npos ||
+         l.find("2147483") != std::string::npos || l.find("4294967") != std::string::npos;
+}
+static long loops = 0;
+static void checkState() {
+  for (int i = 0; i < P_COUNT; i++) {
+    if (rd[i].valid && !std::isfinite(rd[i].value)) fail("values: a shown reading is always a finite number", fmt("%s = %f", LABELS[i], rd[i].value));
+    if (badText(rd[i].shownText)) fail("display: no nan/inf/overflow text on screen", fmt("%s shows '%s'", LABELS[i], rd[i].shownText.c_str()));
+  }
+  if (badText(codesMsg) || badText(maintMsg) || badText(infoMsg) || badText(shownBadge) || badText(shownStatus) ||
+      badText(heroTopShown[0]) || badText(heroTopShown[1]))
+    fail("display: no nan/inf/overflow text on screen", "message: " + std::string(codesMsg.c_str()) + "|" + maintMsg.c_str() + "|" + infoMsg.c_str() + "|" + shownBadge.c_str() + "|" + heroTopShown[0].c_str() + "|" + heroTopShown[1].c_str());
+  if (conn < CS_BT_CONNECTING || conn > CS_RUNNING) fail("state: connection state valid", fmt("conn=%d", (int)conn));
+  if (page < 0 || page >= PAGE_COUNT) fail("state: page valid", fmt("page=%d", (int)page));
+  if (dtcCount < -1 || dtcCount > MAX_CODES || pendCount < -1 || pendCount > MAX_CODES) fail("state: code counts in range", fmt("%d %d", dtcCount, pendCount));
+  if (extStep < 0 || extStep > 3) fail("state: 21D9 sequence step valid", fmt("extStep=%d", extStep));
+  if (!std::isfinite(odoM) || odoM < 0) fail("values: odometer finite", fmt("%f", odoM));
+  if (loops % 50 == 0) {
+    for (int i = 0; i < P_COUNT; i++) if (rd[i].valid && badText(formatValue((PidId)i)))
+      fail("display: no nan/inf/overflow text on screen", fmt("formatValue(%s) = '%s'", LABELS[i], formatValue((PidId)i).c_str()));
+  }
+}
+
+// One pass of the board's loop(), plus the time it would take
+static uint64_t stepUs = 2000;
+static void step() {
+  driveTouch();
+  loop();
+  loops++;
+  simUs += stepUs;
+  checkState();
+}
+static void runFor(double seconds, std::function<void()> each = nullptr) {
+  double end = nowS() + seconds;
+  while (nowS() < end) { step(); if (each) each(); }
+}
+static void keyOff() { truck.keyOn = false; truck.engineOn = false; }
+static void keyOn() { truck.keyOn = true; truck.engineOn = true; truck.keyOnAt = nowS(); }
+
+// Live readings: coolant and speed are polled on every page; trans too when the profile has it
+static bool liveNow() {
+  return rd[P_COOLANT].valid && rd[P_SPEED].valid && (TRANS_SOURCE == TRANS_NONE || rd[P_TRANS].valid);
+}
+// "Did the dash come back?" connected, ECU answering and live readings within t seconds
+static bool recovers(double within, const char *why) {
+  double end = nowS() + within;
+  while (nowS() < end) {
+    step();
+    if (conn == CS_RUNNING && liveNow()) return true;
+  }
+  fail("recovery: back to live readings after a fault", fmt("%s: conn=%d ecuSeen=%d coolant valid=%d after %.0f s", why, (int)conn, ecuSeen, rd[P_COOLANT].valid, within));
+  return false;
+}
+
+static void bootDash() {
+  memset(sim::fb, 0, sizeof sim::fb);
+  lastFeedUs = simUs;
+  setup();
+}
+
+static void report(const char *scenario) {
+  printf("SCENARIO %s profile=%s sim=%.1fh loops=%ld cmds=%ld bt_connects=%ld/%ld\n", scenario, PROFILE_NAME,
+         nowS() / 3600, loops, ad.cmds, btConnectOk, btConnects);
+  pass("watchdog: never more than WATCHDOG_S between feeds");
+  if (wdtTrips) fail("watchdog: never more than WATCHDOG_S between feeds", fmt("%ld trips, worst gap %.1f s at %.0f s", wdtTrips, worstFeedGapUs / 1e6, worstFeedAt));
+  info(fmt("longest time between watchdog feeds: %.1f s (limit %u s)", worstFeedGapUs / 1e6, simWdtTimeoutMs / 1000));
+  for (auto &kv : checks)
+    printf("RESULT %s | %s%s\n", kv.second.fails ? "FAIL" : "PASS", kv.first.c_str(),
+           kv.second.fails ? fmt(" | %ld times, first at %.1f s: %s", kv.second.fails, kv.second.firstAt, kv.second.first.c_str()).c_str() : "");
+  for (auto &s : infos) printf("INFO %s\n", s.c_str());
+}
+
+static void nvsReport(double drivingHours) {
+  long total = 0;
+  for (auto &kv : nvs.writes) {
+    total += kv.second;
+    info(fmt("flash writes: %-8s %6ld (%ld changed the value)", kv.first.c_str(), kv.second, nvs.changedWrites[kv.first]));
+  }
+  if (drivingHours > 0) info(fmt("flash writes per driving hour: %.0f", total / drivingHours));
+}
+
+// =====================================================================
+//  Scenarios
+// =====================================================================
+static double drivingS = 0;
+static void scnDrive(int days) {
+  { Preferences p; p.putUInt("odoM", 250000000u); p.putUInt("oilAtM", 247000000u); }   // odometer set up, like a real owner
+  bootDash();
+  keyOn();
+  if (!recovers(120, "first connect")) return;
+  for (int day = 0; day < days; day++) {
+    // morning drive 40 min, parked 9 h, evening drive 50 min (towing climbs), parked overnight
+    double drives[2] = { 40 * 60.0, 50 * 60.0 }, parks[2] = { 9 * 3600.0, 13.5 * 3600.0 };
+    for (int k = 0; k < 2; k++) {
+      keyOn(); truck.ambient = urand(-25, 35);
+      // Walk the settings matrix: units x LED mode x screen mode x day/night light
+      int m = (day * 2 + k) % 36;
+      unitF = m & 1; unitMi = (m >> 1) & 1; ledMode = (LedMode)((m / 4) % 3); dimMode = (DimMode)((m / 12) % 3);
+      ldrValue = (m % 5 == 0) ? 900 : 40;
+      page = (Page)((day + k) % PAGE_COUNT); fullRedraw();
+      stepUs = 2000;
+      recovers(120, "key on");
+      double t0 = nowS();
+      long seen = 0, live = 0;
+      runFor(drives[k], [&]() {
+        if (nowS() - t0 < 120) return;
+        seen++;
+        if (liveNow()) live++;
+      });
+      if (seen && live < seen * 0.97) fail("drive: live readings >= 97% of driving time", fmt("day %d drive %d: %.1f%%", day, k, 100.0 * live / seen));
+      else pass("drive: live readings >= 97% of driving time");
+      drivingS += nowS() - t0;
+      keyOff();
+      stepUs = 50000;                                // parked: nothing changes, coarser steps
+      runFor(parks[k]);
+    }
+  }
+}
+
+static void scnFuzz(long nloops) {
+  bootDash();
+  keyOn();
+  recovers(120, "first connect");
+  ad.mode = AD_FUZZ; ad.fuzzPct = 60;
+  long start = loops;
+  int pg = 0;
+  while (loops - start < nloops) {
+    step();
+    if (loops % 20000 == 0) { pg = (pg + 1) % PAGE_COUNT; tapAt(nowS(), pg * 64 + 32, 226); }   // visit every page
+    if (loops % 50000 == 0 && page == PAGE_CODES) { tapAt(nowS() + 0.5, 80, 188); }               // READ (03/07/02 parsing)
+  }
+  ad.mode = AD_NORMAL;
+  recovers(180, "after fuzzing stops");
+}
+
+static void scnChurn(int cycles) {
+  bootDash();
+  keyOn();
+  recovers(120, "first connect");
+  for (int i = 0; i < cycles; i++) {
+    int kind = i % 7;
+    switch (kind) {
+      case 0: ad.inRange = false; runFor(urand(0.2f, 30)); ad.inRange = true; break;           // Bluetooth drop
+      case 1: ad.powered = false; runFor(urand(1, 120)); ad.powered = true; break;             // adapter unplugged
+      case 2: keyOff(); runFor(urand(5, 300)); keyOn(); break;                                 // key off/on
+      case 3: ad.mode = AD_SILENT; runFor(urand(5, 60)); ad.mode = AD_NORMAL; break;          // adapter hangs
+      case 4: ad.mode = AD_SLOW; runFor(urand(10, 90)); ad.mode = AD_NORMAL; break;           // slow adapter
+      case 5: { double t = urand(0.05f, 3); runFor(urand(1, 20)); ad.inRange = false; runFor(t); ad.inRange = true; break; }  // drop mid-reply
+      case 6: truck.engineOn = false; runFor(urand(5, 60)); truck.engineOn = true; break;     // stall, key still on
+    }
+    recovers(kind == 1 || kind == 0 ? 200 : 150, kind == 0 ? "BT drop" : kind == 1 ? "adapter unplugged" : kind == 2 ? "key off/on" :
+             kind == 3 ? "adapter silent" : kind == 4 ? "slow adapter" : kind == 5 ? "drop mid-reply" : "stall");
+  }
+}
+
+static void scnTouch(double minutes) {
+  bootDash();
+  keyOn();
+  recovers(120, "first connect");
+  double end = nowS() + minutes * 60;
+  while (nowS() < end) {
+    if (taps.empty()) {
+      double t = nowS() + urand(0.01f, 1.5f);
+      int r = irand(0, 9);
+      if (r < 6) tapAt(t, irand(-5, 330), irand(-5, 250), urand(0.02f, 0.4f));   // anywhere, incl. off-panel
+      else if (r < 8) tapAt(t, irand(0, 4) * 64 + 32, 226);                         // a tab
+      else tapAt(t, irand(0, 319), irand(150, 239), urand(0.02f, 6));              // long holds on buttons
+    }
+    step();
+    if (loops % 5000 == 0) { unitF = irand(0, 1); unitMi = irand(0, 1); }            // units flipped mid-reading
+  }
+}
+
+static void scnRollover() {
+  clockOffsetMs = 0xFFFFFFFFu - 20u * 60 * 1000;   // power-on 20 minutes before millis() wraps
+  bootDash();
+  keyOn();
+  recovers(120, "first connect");
+  info(fmt("millis() at wrap test start: %u", millis()));
+  // Arm the timers just before the wrap: clear-confirm, MAINT confirm, keypad, trend fit, pending check
+  auto toWrapS = [&]() { return (double)(0xFFFFFFFFu - millis()) / 1000.0; };
+  truck.force[P_TRANS] = 100;
+  runFor(std::max(0.0, toWrapS() - 120));
+  truck.force.erase(P_TRANS);
+  truck.force[P_TRANS] = 104;                       // rising trans: trend fit runs across the wrap
+  tapAt(nowS() + 1, 160, 226);                       // CODES
+  tapAt(nowS() + 3, 240, 188);                       // CLEAR (arms)
+  runFor(std::max(0.0, toWrapS() - 2));
+  tapAt(nowS() + 0.1, 224, 226);                      // MAINT
+  tapAt(nowS() + 1, 200, 188);                        // OIL CHANGED (arms across the wrap)
+  double before = nowS();
+  runFor(60, [&]() {
+    truck.force[P_TRANS] = 104 + (float)(nowS() - before) / 60.0f;    // +1 C/min
+    if (armed >= 0 && nowS() - before > 8) fail("rollover: MAINT confirm disarms after 5 s across the wrap", fmt("still armed %.1f s later", nowS() - before));
+    if (clearArmed && nowS() - before > 8) fail("rollover: CLEAR confirm disarms after 5 s across the wrap", "still armed");
+  });
+  pass("rollover: CLEAR confirm disarms after 5 s across the wrap");
+  if (millis() > 0x80000000u) fail("rollover: clock actually wrapped in the test", fmt("millis=%u", millis()));
+  info(fmt("after wrap: millis()=%u, trans trend %d, mins to hot %.1f", millis(), trendDir, minsToHot));
+  truck.force.clear();
+  // Everything that runs on a timer should still run after the wrap
+  long beforeCmds = ad.cmds;
+  runFor(20 * 60);
+  if (ad.cmds - beforeCmds < 1000) fail("rollover: polling continues after the wrap", fmt("%ld commands in 20 min", ad.cmds - beforeCmds));
+  if (!(conn == CS_RUNNING && liveNow())) fail("rollover: polling continues after the wrap", "no live readings");
+  long pend = ad.cmdCount["07"];
+  if (pend == 0) fail("rollover: background pending-code check still runs", "no 07 in the run");
+  // Expiry: stop the ECU answering; values must go stale (--) within ~10 s even after the wrap
+  ad.mode = AD_SILENT;
+  runFor(15);
+  if (rd[P_COOLANT].valid) fail("rollover: stale values expire after the wrap", "coolant still valid 15 s after the adapter went silent");
+  ad.mode = AD_NORMAL;
+  pass("rollover: MAINT confirm disarms after 5 s across the wrap");
+  pass("rollover: stale values expire after the wrap");
+  pass("rollover: background pending-code check still runs");
+  pass("rollover: polling continues after the wrap");
+}
+
+static void scnValues() {
+  bootDash();
+  keyOn();
+  recovers(120, "first connect");
+  // 1) Trans hovering around the warn limit with sensor noise: chirps should not repeat
+  chirps = 0; chirpTimes.clear();
+  truck.force[P_COOLANT] = 90;
+  runFor(30 * 60, []() { truck.force[P_TRANS] = TRANS_WARN_C + urand(-1.5f, 1.5f); });
+  info(fmt("chirps with trans at %d +-1.5 C for 30 min: %ld", TRANS_WARN_C, chirps));
+  if (TRANS_SOURCE != TRANS_NONE && chirps > 3) fail("alarms: no chirp spam near a limit (noise +-1.5 C)", fmt("%ld chirps in 30 min", chirps));
+  else pass("alarms: no chirp spam near a limit (noise +-1.5 C)");
+  // Wider noise (+-3 C): wider than the 2 C hysteresis
+  chirps = 0;
+  runFor(30 * 60, []() { truck.force[P_TRANS] = TRANS_WARN_C + urand(-3, 3); });
+  info(fmt("chirps with trans at %d +-3 C for 30 min: %ld", TRANS_WARN_C, chirps));
+  // 2) Trend: flat, noisy-flat, falling: never "in ~N min"
+  const char *names[3] = { "flat", "noisy", "falling" };
+  for (int k = 0; k < 3; k++) {
+    float base = 95;
+    bool claimed = false; double t0 = nowS();
+    runFor(10 * 60, [&]() {
+      double secs = nowS() - t0;
+      truck.force[P_TRANS] = k == 0 ? base : k == 1 ? base + urand(-4, 4) : base - (float)secs / 30;
+      if (secs > 30 && minsToHot >= 0 && minsToHot <= TREND_SHOW_MIN) claimed = true;
+    });
+    if (claimed) fail("trend: no 'C in ~N min' on flat, noisy or falling temps", names[k]);
+  }
+  pass("trend: no 'C in ~N min' on flat, noisy or falling temps");
+  // 3) Fuel economy edges: speed 0, MAF 0, MAF max, speed max
+  float cases[][2] = { { 0, 0 }, { 0, 9 }, { 100, 0 }, { 255, 655.35f }, { 4, 300 }, { 5, 0.01f }, { 200, 0.01f } };
+  for (auto &c : cases) {
+    truck.force[P_SPEED] = c[0]; truck.force[P_MAF] = c[1];
+    runFor(30);
+    if (rd[P_ECON].valid && (!std::isfinite(rd[P_ECON].value) || rd[P_ECON].value < 0))
+      fail("fuel economy: finite and >= 0 for any speed/MAF", fmt("speed %.0f MAF %.2f -> %f", c[0], c[1], rd[P_ECON].value));
+  }
+  pass("fuel economy: finite and >= 0 for any speed/MAF");
+  // 4) Extreme raw values for every reading (decoder limits)
+  truck.force.clear();
+  int ids[] = { P_TRANS, P_COOLANT, P_RPM, P_SPEED, P_IAT, P_STFT1, P_LTFT1, P_TPS, P_LOAD, P_MAF };
+  for (int id : ids) for (float v : { -1000.0f, -40.0f, 0.0f, 215.0f, 1e6f }) {
+    truck.force[id] = v;
+    runFor(20);
+    truck.force.erase(id);
+  }
+  truck.force.clear();
+  // 5) Sensor dropout: one reading starts answering NO DATA mid-drive
+  truck.hasMaf = false;
+  runFor(120);
+  if (rd[P_MAF].valid) fail("dropout: a reading that stops answering goes N/A, not frozen", "MAF still valid after 2 min of NO DATA");
+  else pass("dropout: a reading that stops answering goes N/A, not frozen");
+  truck.hasMaf = true;
+  // 6) Stop-and-go traffic for an hour, trans hot: how often does flash get written?
+  odoKnown = true;
+  long w0 = 0; for (auto &kv : nvs.writes) w0 += kv.second;
+  double t0 = nowS();
+  runFor(3600, [&]() {
+    double c = fmod(nowS() - t0, 12);
+    truck.force[P_SPEED] = c < 6 ? 0 : 12;          // 6 s stopped, 6 s creeping at 12 km/h
+    truck.force[P_TRANS] = 104;
+  });
+  truck.force.clear();
+  long w1 = 0; for (auto &kv : nvs.writes) w1 += kv.second;
+  info(fmt("flash writes in 1 h of stop-and-go (stop every 12 s, trans 104 C): %ld", w1 - w0));
+}
+
+static void scnNvs(int c) {
+  // Start-up with what flash might hold after a power cut, a downgrade or a bug
+  switch (c) {
+    case 0: break;                                                       // brand new board: nothing saved
+    case 1: { Preferences p; p.putUInt("odoM", 0xFFFFFFFF); p.putUInt("oilAtM", 0xFFFFFFFE); p.putUInt("heatS", 0xFFFFFFFF); break; }
+    case 2: { Preferences p; p.putUChar("dimMode", 255); p.putUChar("ledMode", 200); p.putBool("unitF", true); p.putBool("unitMi", true); break; }
+    case 3: { Preferences p; uint8_t b[5] = { 1, 2, 3, 4, 5 }; p.putBytes("pidMask", b, 5); p.putString("obdAddr", "zz:not an address"); break; }
+    case 4: { Preferences p; p.putString("odoM", "garbage"); p.putUInt("ledMode", 7); p.putUInt("unitF", 1); break; }   // wrong types
+    case 5: { Preferences p; p.putUInt("odoM", 5000000); p.putUInt("oilAtM", 9000000); break; }    // last oil after the odometer
+    case 6: { Preferences p; uint8_t z[12] = { 0 }; p.putBytes("pidMask", z, 12); break; }          // scan said: nothing supported
+    case 7: { Preferences p; std::string s(4000, 'A'); p.putString("obdAddr", s.c_str()); break; }  // huge string
+  }
+  bootDash();
+  keyOn();
+  recovers(150, fmt("nvs case %d", c).c_str());
+  for (int pg = 0; pg < PAGE_COUNT; pg++) { tapAt(nowS() + 0.1, pg * 64 + 32, 226); runFor(3); }
+  runFor(120);
+  info(fmt("nvs case %d: odoM=%.0f oilAtM=%u heatSec=%u dim=%d led=%d scanned=%d", c, odoM, oilAtM, heatSec, (int)dimMode, (int)ledMode, scanned));
+  pass(fmt("nvs: case %d starts, connects and shows every page", c));
+}
+
+// Finding E1: ELMduino's multi-line parser reads through a null pointer when the
+// reply's last line has a ':' but no carriage return before the '>' prompt
+// (bytes lost on the Bluetooth link, or a non-standard adapter). On the board
+// that is a LoadProhibited panic and a reboot.
+static void scnElmCrash() {
+  bootDash();
+  keyOn();
+  recovers(120, "first connect");
+  printf("Sending the reply \"0:4105\" with no carriage return before '>' ...\n");
+  fflush(stdout);
+  injectOnce = "0:4105";
+  runFor(5);
+  printf("RESULT PASS | elmcrash: survived (ELMduino fixed?)\n");
+}
+
+// Parked with the key off while the dash stays powered (an always-on 12 V socket):
+// how hard does it keep working the adapter, and what does the screen say?
+static void scnParked() {
+  bootDash();
+  keyOn();
+  recovers(120, "first connect");
+  keyOff();
+  runFor(60);
+  long c0 = ad.cmds; double t0 = nowS();
+  long w0 = 0; for (auto &kv : nvs.writes) w0 += kv.second;
+  runFor(4 * 3600);
+  long w1 = 0; for (auto &kv : nvs.writes) w1 += kv.second;
+  info(fmt("parked 4 h, key off: %.0f adapter requests per hour, %ld flash writes, status '%s', backlight duty %d",
+           (ad.cmds - c0) / ((nowS() - t0) / 3600), w1 - w0, shownStatus.c_str(), backlight));
+  pass("parked: runs 4 h key-off without faults");
+  keyOn();
+  recovers(150, "key on after parking");
+}
+
+static void savePPM(const char *path) {
+  FILE *f = fopen(path, "wb"); if (!f) return;
+  fprintf(f, "P6\n320 240\n255\n");
+  for (int y = 0; y < 240; y++) for (int x = 0; x < 320; x++) {
+    uint16_t c = sim::fb[y][x];
+    uint8_t px[3] = { (uint8_t)((c >> 11) * 255 / 31), (uint8_t)(((c >> 5) & 63) * 255 / 63), (uint8_t)((c & 31) * 255 / 31) };
+    fwrite(px, 1, 3, f);
+  }
+  fclose(f);
+}
+
+static void scnRender(const char *dir) {
+  bootDash();
+  keyOn();
+  recovers(120, "first connect");
+  struct Ex { const char *name; std::map<int, float> v; bool f, mi; };
+  std::vector<Ex> ex = {
+    { "max_c", { { P_TRANS, 150 }, { P_TRANS2, 150 }, { P_COOLANT, 130 }, { P_RPM, 6999 }, { P_SPEED, 199 }, { P_IAT, 79 }, { P_MAF, 655 }, { P_LOAD, 100 }, { P_TPS, 100 }, { P_STFT1, -100 }, { P_LTFT1, 99.2f }, { P_STFT2, -99.2f }, { P_LTFT2, 100 } }, false, false },
+    { "max_f", { { P_TRANS, 150 }, { P_TRANS2, 150 }, { P_COOLANT, 130 }, { P_RPM, 6999 }, { P_SPEED, 199 }, { P_IAT, 79 }, { P_MAF, 655 }, { P_LOAD, 100 }, { P_TPS, 100 } }, true, true },
+    { "min_c", { { P_TRANS, -39 }, { P_TRANS2, -39 }, { P_COOLANT, -40 }, { P_RPM, 0 }, { P_SPEED, 0 }, { P_IAT, -40 }, { P_MAF, 0 }, { P_STFT1, -100 } }, false, false },
+    { "min_f", { { P_TRANS, -39 }, { P_TRANS2, -39 }, { P_COOLANT, -40 }, { P_RPM, 0 }, { P_SPEED, 0 }, { P_IAT, -40 }, { P_MAF, 0 } }, true, true },
+  };
+  for (auto &e : ex) {
+    truck.force = e.v;
+    unitF = e.f; unitMi = e.mi;
+    odoM = 999999e3 * (e.mi ? 1.609344 : 1); savedOdoM = odoM; odoKnown = true; oilAtM = 0; heatSec = 99999 * 60;
+    dtcCount = MAX_CODES; pendCount = MAX_CODES;
+    for (int i = 0; i < MAX_CODES; i++) { dtcCodes[i] = "P3FFF"; pendCodes[i] = "U3FFF"; }
+    for (int pg = 0; pg < PAGE_COUNT; pg++) {
+      tapAt(nowS() + 0.1, pg * 64 + 32, 226);
+      runFor(25);                                     // trans/coolant need two agreeing out-of-range replies
+      char p[600]; snprintf(p, sizeof p, "%s/%s_%s_p%d.ppm", dir, PROFILE_NAME_SHORT, e.name, pg);
+      savePPM(p);
+    }
+  }
+  pass("render: every page drawn at extreme values (see PPMs)");
+}
+
+// =====================================================================
+#ifdef STRESS_ASAN
+extern "C" void __sanitizer_set_death_callback(void (*)(void));
+#endif
+static void onDeath() {
+  std::string r;
+  for (unsigned char ch : lastReply) r += (ch >= 32 && ch < 127) ? std::string(1, ch) : fmt("\\x%02x", ch);
+  fprintf(stderr, "LAST COMMAND %s at %.1f s, page %d, conn %d; LAST REPLY \"%s\"\n", lastCmd.c_str(), nowS(), (int)page, (int)conn, r.c_str());
+}
+
+int main(int argc, char **argv) {
+#ifdef STRESS_ASAN
+  __sanitizer_set_death_callback(onDeath);
+#endif
+  if (argc < 2) { fprintf(stderr, "usage: %s drive|fuzz|churn|touch|rollover|values|nvs|render [options]\n", argv[0]); return 2; }
+  std::string scn = argv[1];
+  long n = -1; const char *out = ".";
+  for (int i = 2; i < argc; i++) {
+    std::string a = argv[i];
+    auto next = [&]() { return i + 1 < argc ? argv[++i] : ""; };
+    if (a == "--seed") rng.seed(atoi(next()));
+    else if (a == "--start-ms") clockOffsetMs = (uint32_t)strtoul(next(), nullptr, 0);
+    else if (a == "--log") serialLog = fopen(next(), "w");
+    else if (a == "--days" || a == "--loops" || a == "--cycles" || a == "--minutes" || a == "--case") n = atol(next());
+    else out = argv[i];
+  }
+  gfx->begin();
+  if (scn == "drive") scnDrive(n < 0 ? 7 : n);
+  else if (scn == "fuzz") scnFuzz(n < 0 ? 2000000 : n);
+  else if (scn == "churn") scnChurn(n < 0 ? 1000 : n);
+  else if (scn == "touch") scnTouch(n < 0 ? 60 : n);
+  else if (scn == "rollover") scnRollover();
+  else if (scn == "values") scnValues();
+  else if (scn == "nvs") scnNvs(n < 0 ? 0 : n);
+  else if (scn == "render") scnRender(out);
+  else if (scn == "parked") scnParked();
+  else if (scn == "elmcrash") { scnElmCrash(); return 0; }
+  else { fprintf(stderr, "unknown scenario\n"); return 2; }
+  if (scn == "drive") {
+    nvsReport(drivingS / 3600);
+    info(fmt("odometer estimate after the run: %.1f km (driving %.1f h)", odoM / 1000, drivingS / 3600));
+    for (auto &kv : ad.cmdCount) if (kv.second > 1000) info(fmt("command %-6s sent %ld times (%.2f/s of driving)", kv.first.c_str(), kv.second, kv.second / std::max(1.0, drivingS)));
+  }
+  else nvsReport(0);
+#ifndef STRESS_ASAN
+  info(fmt("heap: %lld bytes live at the end, peak %lld, %lld allocations", heapLive, heapPeak, heapAllocs));
+#endif
+  report(scn.c_str());
+  bool anyFail = false;
+  for (auto &kv : checks) if (kv.second.fails) anyFail = true;
+  if (serialLog) fclose(serialLog);
+  return anyFail ? 1 : 0;
+}
