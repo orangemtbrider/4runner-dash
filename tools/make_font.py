@@ -26,7 +26,7 @@ DIGITS = "0123456789"
 # name, pixel size, characters ("\xb0" = degree sign)
 SIZES = [
     ("FONT_BIG",   60, DIGITS + ".-+\xb0NA/"),
-    ("FONT_MED",   24, DIGITS + ".-+\xb0NA/%CV"),
+    ("FONT_MED",   24, DIGITS + ".-+\xb0NA/%CVF"),   # F for °F
     ("FONT_SMALL", 15, UPPER + DIGITS + " .-+\xb0/%:~,()?!'"),
 ]
 
