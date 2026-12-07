@@ -52,7 +52,7 @@ If you try it on another truck, please open an issue saying what it showed (year
 
 The full guide is in **[FourRunnerDash/README.md](FourRunnerDash/README.md)**: installing the Arduino software, uploading, pairing the adapter, checking the trans temp reading and every feature in detail.
 
-Short version: Arduino IDE 2 + esp32 core 3.3.x, the libraries ELMduino, GFX Library for Arduino and XPT2046_Touchscreen, board "ESP32 Dev Module" with the "Huge APP" partition scheme, pick your truck's profile in `FourRunnerDash/local_config.h`, then upload `FourRunnerDash/FourRunnerDash.ino`. Step by step for a first build: **[docs/build-guide.md](docs/build-guide.md)**.
+Short version: Arduino IDE 2 + esp32 core 3.3.x, the libraries GFX Library for Arduino and XPT2046_Touchscreen (ELMduino comes inside the sketch), board "ESP32 Dev Module" with the "Huge APP" partition scheme, pick your truck's profile in `FourRunnerDash/local_config.h`, then upload `FourRunnerDash/FourRunnerDash.ino`. Step by step for a first build: **[docs/build-guide.md](docs/build-guide.md)**.
 
 Want a different look? `theme.h` holds the colours and styles, and on a Mac `tools/Customize Look.command` opens a live preview editor.
 
@@ -70,6 +70,6 @@ Want a different look? `theme.h` holds the colours and styles, and on a Mac `too
 
 ## Credits
 
-Uses [ELMduino](https://github.com/PowerBroker2/ELMduino), [GFX Library for Arduino](https://github.com/moononournation/Arduino_GFX) and [XPT2046_Touchscreen](https://github.com/PaulStoffregen/XPT2046_Touchscreen). The trans temp code comes from the ScanGauge X-Gauge community. The smooth font is built from [Barlow Condensed](https://github.com/jpt/barlow) (SIL Open Font License 1.1, see `licenses/`).
+Uses [ELMduino](https://github.com/PowerBroker2/ELMduino) (a copy of 3.4.1 with two crash fixes is in `FourRunnerDash/src/ELMduino`, MIT licence), [GFX Library for Arduino](https://github.com/moononournation/Arduino_GFX) and [XPT2046_Touchscreen](https://github.com/PaulStoffregen/XPT2046_Touchscreen). The trans temp code comes from the ScanGauge X-Gauge community. The smooth font is built from [Barlow Condensed](https://github.com/jpt/barlow) (SIL Open Font License 1.1, see `licenses/`).
 
 Code is MIT licensed. "Toyota", "4Runner", "Tacoma", "Land Cruiser", "Lexus" and "GX" are trademarks of Toyota Motor Corporation, used here only to say which vehicles this works with.

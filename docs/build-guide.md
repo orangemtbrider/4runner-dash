@@ -21,7 +21,7 @@ The dash asks the truck which readings it supports. Anything the truck doesn't r
 |---|---|
 | **ESP32-2432S028R "Cheap Yellow Display"**, 2.8" | Buy the version that comes with an acrylic case (DIYmalls sells one). Both the one-USB and two-USB versions work; see step 3 |
 | **Veepeak OBDCheck VP11, the Bluetooth version marked "Android"** | **Not** the BLE / iPhone version. The screen only talks to classic Bluetooth |
-| 12 V USB car charger | Any decent one with a USB-A port |
+| 12 V USB car charger | Any decent one with a USB-A port. Best in a socket that switches off with the key. If yours stays live, the dash goes quiet and dim with the key off (`KEY OFF?`), but the adapter stays powered |
 | Micro-USB **data** cable | Some cheap cables are charge-only and won't upload. If the computer doesn't see the board, try another cable |
 | Mount (optional) | Double-sided tape, a phone vent clip, or a 3D-printed bracket |
 
@@ -32,9 +32,10 @@ The dash asks the truck which readings it supports. Anything the truck doesn't r
    `https://espressif.github.io/arduino-esp32/package_esp32_index.json`
 3. **Tools > Board > Boards Manager**, search **esp32**, install **"esp32 by Espressif Systems" version 3.3.13**. Don't use 4.x: it drops the Bluetooth library this needs.
 4. **Tools > Manage Libraries**, install:
-   - **ELMduino** (PowerBroker2)
    - **GFX Library for Arduino** (Moon On Our Nation)
    - **XPT2046_Touchscreen** (Paul Stoffregen)
+
+   ELMduino is already inside the sketch (`FourRunnerDash/src/ELMduino`, with two crash fixes), so skip it.
 5. If your computer doesn't see the board later, install the **CH340** USB driver from the chip maker's (WCH) site.
 
 ## 3. Get the code and set it up for your truck

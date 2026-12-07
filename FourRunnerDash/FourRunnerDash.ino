@@ -30,7 +30,7 @@
 
 #include <esp_arduino_version.h>
 #include <BluetoothSerial.h>
-#include <ELMduino.h>
+#include "src/ELMduino/ELMduino.h"   // ELMduino 3.4.1 with two crash fixes (src/ELMduino/ELMduino.cpp)
 #include <Arduino_GFX_Library.h>
 #include <SPI.h>
 #include <XPT2046_Touchscreen.h>
@@ -151,6 +151,13 @@ uint8_t OBD_MAC[6] = OBD_MAC_BYTES;
 #ifndef VOLTS_LOW
 #define VOLTS_LOW          12.0        // below this with engine running = charging problem
 #endif
+// After a warning chirp, stay quiet this long before chirping again (the tile
+// and LED keep showing the warning). 5 min: a trans temp swinging around the
+// limit on rolling hills otherwise chirps every few seconds, while a second
+// climb a few minutes later still gets its own chirp. Critical always beeps.
+#ifndef CHIRP_COOLDOWN_MIN
+#define CHIRP_COOLDOWN_MIN 5
+#endif
 
 // Display quirks — some CYD batches need one of these flipped
 // Board version. Alex's board has two USB ports (micro-USB + USB-C): the "CYD2USB"
@@ -252,6 +259,24 @@ uint8_t OBD_MAC[6] = OBD_MAC_BYTES;
 #endif
 #ifndef BRIGHT_NIGHT
 #define BRIGHT_NIGHT       40
+#endif
+
+// Key off, dash still powered (a 12 V socket that stays live): after this long
+// with no answer from the engine computer, the dash stops polling, asks once
+// every KEYOFF_PROBE_S instead (a tap asks at once), reads the battery from the
+// adapter in between (ATRV, which never touches the truck's bus, so the battery
+// tile stays live and a started engine is noticed), shows "KEY OFF?", dims to
+// BRIGHT_KEYOFF and turns the LED off. Full polling returns with the first
+// answer. Without this it sends ~1,500 (K-line) to ~33,000 (CAN) requests an
+// hour all night, which can keep a CAN truck's modules awake.
+#ifndef KEYOFF_AFTER_S
+#define KEYOFF_AFTER_S     60
+#endif
+#ifndef KEYOFF_PROBE_S
+#define KEYOFF_PROBE_S     30
+#endif
+#ifndef BRIGHT_KEYOFF
+#define BRIGHT_KEYOFF      15
 #endif
 #ifndef LDR_NIGHT_ABOVE
 #define LDR_NIGHT_ABOVE    600         // switch to night brightness above this reading
@@ -475,6 +500,8 @@ PendingAction pending = PA_NONE;
 // Alarms
 int      worstLevel = 0;           // 0 ok, 1 warn, 2 crit
 uint32_t lastBeep = 0;
+uint32_t lastChirpMs = 0;          // last warning chirp (see CHIRP_COOLDOWN_MIN)
+bool     chirpedYet = false;
 
 // Touch: a tap counts once per press. A press ends after 60 ms with no touch.
 uint32_t lastTouchSeenMs = 0;
@@ -524,6 +551,9 @@ bool     ftFlag[2] = { false, false };  // latched for the trip once flagged
 bool     ftSeen[2] = { false, false };  // a warm reading arrived this trip
 float    ftFlagVal[2] = { 0, 0 };
 uint32_t lastSlowPollMs = 0;
+uint32_t lastSendMs = 0;           // last request sent to the truck (key-off probing)
+bool     probeVoltsNext = false;   // key-off: alternate ECU probe and adapter volts
+bool     probeNow = false;         // key-off: a tap asks the truck straight away
 uint8_t  slowIdx = 0;
 
 // Screen brightness
@@ -1114,6 +1144,7 @@ void updateStatus() {
   uint16_t c;
   if (conn == CS_BT_CONNECTING)      { s = "BT CONNECTING...";   c = C_WARN; }
   else if (conn == CS_ELM_INIT)      { s = "ADAPTER INIT...";    c = C_WARN; }
+  else if (keyOffQuiet())            { s = "KEY OFF?";           c = C_DIM; }
   else if (!ecuSeen)                 { s = "WAITING FOR ECU";    c = C_WARN; }
   else if (consecutiveFails >= 6)    { s = "ECU NOT RESPONDING"; c = C_CRIT; }
   else                               { s = "ECU OK";             c = C_OK; }
@@ -1367,6 +1398,9 @@ void resetReadings() {
   extTrans = false;
   extStep = 0;
   lastMafMs = 0;
+  lastEcuOkMs = millis();       // key-off silence is counted from the (re)connect
+  probeNow = false;
+  probeVoltsNext = false;
 }
 
 // =====================================================================
@@ -1380,6 +1414,16 @@ const PidId *pollList(uint8_t &n) {
     case PAGE_INFO:  n = sizeof(POLL_CODES) / sizeof(PidId); return POLL_CODES;
     default:         n = sizeof(POLL_MAIN)  / sizeof(PidId); return POLL_MAIN;
   }
+}
+
+// Key off: the engine computer hasn't answered for KEYOFF_AFTER_S and the
+// battery isn't charging. Volts come from the adapter, so they keep arriving with
+// the key off: 13.2 V or more means the alternator is turning, so a silent ECU
+// with the engine running is a fault, not a parked truck. Then the dash keeps
+// polling and shows ECU NOT RESPONDING in red.
+bool keyOffQuiet() {
+  if (conn != CS_RUNNING || millis() - lastEcuOkMs <= KEYOFF_AFTER_S * 1000UL) return false;
+  return !(rd[P_VOLTS].valid && rd[P_VOLTS].value >= 13.2f);
 }
 
 bool engineWarm() { return rd[P_COOLANT].valid && rd[P_COOLANT].value >= FT_WARM_C; }
@@ -1446,7 +1490,9 @@ void expireReadings() {
   uint32_t now = millis();
   for (int i = 0; i < P_COUNT; i++) {
     if (i == P_TRIPECON) continue;                // a trip figure, not a live reading
-    if (rd[i].valid && now - rd[i].lastGoodMs > STALE_MS) {
+    // Key off, volts are only read every KEYOFF_PROBE_S: keep them on screen until the next one
+    uint32_t maxAge = (i == P_VOLTS && keyOffQuiet()) ? KEYOFF_PROBE_S * 1000UL + STALE_MS : STALE_MS;
+    if (rd[i].valid && now - rd[i].lastGoodMs > maxAge) {
       rd[i].valid = false;
       if (i == P_RPM) engineRunSince = 0;
     }
@@ -1481,7 +1527,12 @@ bool extTransStep(int8_t st) {
 
 void pollStep() {
   if (!queryInFlight) {
-    pickNextPid();
+    if (keyOffQuiet()) {                     // key-off probe: any ECU answer ends the quiet,
+      curPid = probeVoltsNext ? P_VOLTS : P_COOLANT;   // and 13.2 V or more (charging) does too
+      probeVoltsNext = !probeVoltsNext;
+    }
+    else pickNextPid();
+    lastSendMs = millis();
     if (curPid == P_TRANS && extTrans) { elm.sendCommand("ATSH7E0"); extStep = 1; }
     else elm.sendCommand(SPEC[curPid].cmd);
     queryInFlight = true;
@@ -1860,13 +1911,20 @@ void checkThermostatDeadline() {
 
 // Save odometer every 500 m and heat every 60 s while driving, and both whenever
 // the truck stops. Keying off mid-drive loses at most that much.
+bool stopSaved = false;            // this stop's save is done (cleared when moving again)
+
+// Saves at most once per stop (plus every 500 m and every minute of heat), so
+// stop-and-go traffic with hot fluid doesn't write flash every second.
 void maybeSaveMaint() {
   bool stopped = rd[P_SPEED].valid && rd[P_SPEED].value < 1;
+  if (!stopped) stopSaved = false;
+  bool newStop = stopped && !stopSaved;
+  if (newStop) stopSaved = true;
   if (odoKnown) {
     double unsaved = odoM - savedOdoM;
-    if (unsaved >= 500 || (stopped && unsaved >= 10)) saveOdo();
+    if (unsaved >= 500 || (newStop && unsaved >= 10)) saveOdo();
   }
-  if (heatSec - savedHeatSec >= 60 || (stopped && heatSec != savedHeatSec)) saveHeat();
+  if (heatSec - savedHeatSec >= 60 || (newStop && heatSec != savedHeatSec)) saveHeat();
 }
 
 // --- MAINT page ---
@@ -2229,6 +2287,7 @@ void updateBrightness() {
     else if (ldrNight && ldrAvg < LDR_DAY_BELOW) ldrNight = false;
   }
   int target = nightNow() ? BRIGHT_NIGHT : BRIGHT_DAY;
+  if (keyOffQuiet()) target = min(target, BRIGHT_KEYOFF);
   if (worstLevel == 2) target = BRIGHT_DAY;
   if (curBright != target && now - lastFadeMs >= 15) {
     lastFadeMs = now;
@@ -2529,6 +2588,7 @@ void handleTouch() {
   int x = 0, y = 0;
   bool t = readTouch(x, y);
   if (!newPress(t, millis(), lastTouchSeenMs, fingerDown)) return;
+  if (keyOffQuiet()) probeNow = true;   // key off: any tap checks the truck now
 
   // Bottom nav
   if (y >= navTouchTop()) {
@@ -2578,9 +2638,16 @@ void updateAlarms() {
     if (millis() - lastBeep > 2000) { beep(2600, 250); lastBeep = millis(); }
   } else if (lvl == 1) {
     setLed(true, true, false);  // amber-ish
-    if (worstLevel < 1) beep(2000, 150);  // single chirp when entering warning
+    // One chirp when entering warning, then quiet for CHIRP_COOLDOWN_MIN
+    if (worstLevel < 1 && (!chirpedYet || millis() - lastChirpMs >= CHIRP_COOLDOWN_MIN * 60000UL)) {
+      beep(2000, 150);
+      lastChirpMs = millis();
+      chirpedYet = true;
+    }
   } else {
-    if (ledMode == LED_RAINBOW) {
+    if (keyOffQuiet()) {
+      setLed(false, false, false);       // key off: dark all night
+    } else if (ledMode == LED_RAINBOW) {
       uint8_t r, g, b;
       rainbowRGB(millis(), RAINBOW_CYCLE_MS, nightNow() ? RAINBOW_NIGHT : RAINBOW_DAY, r, g, b);
       ledRGB(r, g, b);
@@ -3259,8 +3326,13 @@ void loop() {
     nextPendingCheckMs = millis() + PENDING_EVERY_MIN * 60000UL;
   }
 
+  // Key off: only a probe every KEYOFF_PROBE_S (or right after a tap); the
+  // background jobs wait for the truck, the driver's own READ/CLEAR still run.
+  bool quiet = keyOffQuiet();
+  bool userAction = (pending == PA_READ || pending == PA_CLEAR);
+
   // Blocking code commands only run between PID queries
-  if (pending != PA_NONE && !queryInFlight) {
+  if (pending != PA_NONE && !queryInFlight && (!quiet || userAction)) {
     PendingAction a = pending;
     pending = PA_NONE;
     if (a == PA_READ)  doReadCodes();
@@ -3268,7 +3340,10 @@ void loop() {
     if (a == PA_AUTO_PENDING) doAutoPending();
     if (a == PA_SCAN) doScan();
     if (a == PA_PROTO) doProtoCheck();
-  } else {
+  } else if (!quiet || queryInFlight || probeNow || millis() - lastSendMs >= KEYOFF_PROBE_S * 500UL) {
+    // Two probes per KEYOFF_PROBE_S: the ECU, then the adapter's volts. A tap asks the ECU now;
+    // a tap during a probe's wait asks right after it.
+    if (!queryInFlight) { if (probeNow) probeVoltsNext = false; probeNow = false; }
     pollStep();
   }
 

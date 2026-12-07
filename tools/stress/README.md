@@ -1,0 +1,53 @@
+# Stress tests
+
+Runs the dash's real `setup()` and `loop()` on the Mac for simulated days, weeks and months, against fakes for everything outside the board:
+
+- a fake truck (engine, trans and coolant that warm up, climbs that heat the trans, key off/on)
+- a fake ELM327 adapter whose replies are parsed by the **real ELMduino library** (the sketch's own patched copy in `FourRunnerDash/src/ELMduino`)
+- fake Bluetooth (drops, adapter unplugged, slow or silent adapter)
+- a fake touch screen, fake flash storage (counts every write) and a simulated clock (`millis()` can start just before it wraps at 49.7 days)
+
+Everything is compiled with AddressSanitizer and UndefinedBehaviorSanitizer, so a memory error or undefined maths stops the run with the line that caused it. Findings are written up in `docs/stress-test-2026-12.md`.
+
+## Run
+
+```bash
+tools/stress/run_all.sh quick
+```
+
+`quick` takes about 10 minutes. Without it, the full suite takes about an hour: every scenario on all 7 vehicle profiles, plus 52 days of driving on the default profile, which crosses the `millis()` wrap. Results go to `tools/stress/build/results/`, one file per profile and scenario. The script exits with 1 if any check fails, except known findings that are listed in `KNOWN`.
+
+One scenario on one profile:
+
+```bash
+tools/stress/build.sh gx470
+tools/stress/build/stress_gx470 fuzz --loops 2000000 --seed 3
+```
+
+| Scenario | What it attacks |
+|---|---|
+| `drive --days N` | Daily driving and parking, walking through every units / LED / screen mode. Checks live readings, flash writes per hour and the odometer |
+| `fuzz --loops N` | Adapter replies of garbage, truncated, oversized, error messages, odd-length hex, wrong headers and broken multi-frame replies |
+| `churn --cycles N` | Bluetooth drops (including mid-reply), adapter unplugged, key off/on, stalls, silent or slow adapter. Checks it recovers each time |
+| `touch --minutes N` | Random taps, holds and off-screen presses on every page, with units flipped mid-reading |
+| `rollover` | Starts 20 minutes before `millis()` wraps, with confirms, the keypad and the trend fit running across the wrap |
+| `values` | Alarm hysteresis near a limit, the trend estimate on flat/noisy/falling temps, fuel economy edge cases, extreme raw values, sensor dropout, stop-and-go flash writes. Regression tests for M2 (chirp cooldown) and L1 (one save per stop) |
+| `nvs --case 0..7` | Start-up with missing, wrong-type or nonsense saved values |
+| `parked` | Key off for 4 hours with the dash still powered. Regression test for M1: slow probing, grey `KEY OFF?`, dim screen, LED off, quick recovery on key-on or a tap, and a silent ECU with the engine running stays red |
+| `render OUTDIR` | Extreme values on every page, saved as PPM pictures |
+| `elmcrash` | Regression test for finding E1: malformed and 256-character multi-line replies must not crash ELMduino |
+
+Common options: `--seed N`, `--start-ms N` (the clock at power-on), `--log FILE` (the dash's serial output).
+
+Checks that run on every pass of `loop()`:
+
+- **Read-only:** every command sent is a read. Mode 04 is allowed only after two separate taps on CLEAR/CONFIRM. 21D9 is only sent on CAN `TRANS_TOYOTA_EXT` trucks with header 7E0. No-trans profiles never ask for trans temp.
+- **On screen:** no reading is NaN or infinite, and no text shows `nan`, `inf` or an overflowed number.
+- **State:** the page, connection state, code counts and 21D9 step stay valid.
+- **Watchdog:** the longest gap between watchdog feeds stays under the 90 s limit.
+
+The plain build (`build.sh PROFILE plain`) has no sanitizers and counts heap memory, for leak checks:
+
+```bash
+build/stress_4runner_3rdgen_auto_plain drive --days 4
+```

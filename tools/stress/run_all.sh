@@ -1,0 +1,44 @@
+#!/bin/zsh
+# Runs the whole stress suite: every scenario on every vehicle profile.
+#   tools/stress/run_all.sh [quick]     quick: shorter runs (~5 min), for after a change
+# Writes tools/stress/build/results/*.txt and prints a summary. Exit code 1 if
+# any check FAILs that isn't a known, reported finding (see KNOWN below).
+HERE="${0:A:h}"
+QUICK="${1:-}"
+R="$HERE/build/results"; mkdir -p "$R"
+PROFILES=("$HERE"/../../FourRunnerDash/profiles/*.h(:t:r))
+for p in $PROFILES; do "$HERE/build.sh" $p > "$R/build_$p.log" 2>&1 || { echo "build failed: $p"; exit 1; }; done
+if [[ -n "$QUICK" ]]; then DAYS=2; FUZZ=500000; CYC=140; MIN=15; else DAYS=7; FUZZ=2000000; CYC=1000; MIN=60; fi
+run() {  # profile name scenario args...
+  local p=$1 n=$2; shift 2
+  "$HERE/build/stress_$p" "$@" > "$R/${p}__$n.txt" 2>&1
+  echo "exit $?" >> "$R/${p}__$n.txt"
+}
+for p in $PROFILES; do
+  run $p drive drive --days $DAYS &
+  run $p fuzz1 fuzz --loops $FUZZ --seed 1 &
+  run $p fuzz2 fuzz --loops $FUZZ --seed 2 &
+  run $p churn churn --cycles $CYC &
+  run $p touch touch --minutes $MIN &
+  run $p rollover rollover &
+  run $p values values &
+  run $p parked parked &
+  wait
+  for c in 0 1 2 3 4 5 6 7; do run $p nvs$c nvs --case $c & done
+  mkdir -p "$R/render"; run $p render render "$R/render" &
+  run $p elmcrash elmcrash &
+  wait
+done
+[[ -z "$QUICK" ]] && run 4runner_3rdgen_auto drive52 drive --days 52    # crosses the 49.7-day millis() wrap
+# Summary
+KNOWN=()
+bad=0
+for f in "$R"/*.txt; do
+  n="${f:t:r}"
+  if grep -q "^RESULT FAIL\|runtime error\|ERROR: AddressSanitizer" "$f" || ! grep -q "^exit 0" "$f"; then
+    known=0; for k in $KNOWN; do [[ "$n" == *__$k ]] && known=1; done
+    if (( known )); then echo "KNOWN  $n"; else echo "FAIL   $n"; bad=1; fi
+  fi
+done
+echo "Results in $R"
+exit $bad
