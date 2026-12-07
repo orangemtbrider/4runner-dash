@@ -30,7 +30,7 @@ done
 # The sketch as Arduino builds it (adds function prototypes), next to the theme to use
 BUILD=$(mktemp -d)
 trap 'rm -rf "$BUILD"' EXIT
-~/.arduino-fourrunner/acli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app --preprocess "$SKETCH" > "$BUILD/sketch.cpp"
+~/.arduino-fourrunner/acli compile --fqbn esp32:esp32:esp32:PartitionScheme=no_fs --preprocess "$SKETCH" > "$BUILD/sketch.cpp"
 grep -v '^#line' "$BUILD/sketch.cpp" > "$BUILD/s2.cpp" && mv "$BUILD/s2.cpp" "$BUILD/sketch.cpp"
 EXTRA=()
 if [[ "$MODE" == runtime ]]; then

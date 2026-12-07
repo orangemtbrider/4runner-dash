@@ -52,7 +52,7 @@ If you try it on another truck, please open an issue saying what it showed (year
 
 The full guide is in **[FourRunnerDash/README.md](FourRunnerDash/README.md)**: installing the Arduino software, uploading, pairing the adapter, checking the trans temp reading and every feature in detail.
 
-Short version: Arduino IDE 2 + esp32 core 3.3.x, the libraries GFX Library for Arduino and XPT2046_Touchscreen (ELMduino comes inside the sketch), board "ESP32 Dev Module" with the "Huge APP" partition scheme, pick your truck's profile in `FourRunnerDash/local_config.h`, then upload `FourRunnerDash/FourRunnerDash.ino`. Step by step for a first build: **[docs/build-guide.md](docs/build-guide.md)**.
+Short version: Arduino IDE 2 + esp32 core 3.3.x, the libraries GFX Library for Arduino and XPT2046_Touchscreen (ELMduino comes inside the sketch), board "ESP32 Dev Module" with the "No FS 4MB (2MB APP x2)" partition scheme, pick your truck's profile in `FourRunnerDash/local_config.h`, then upload `FourRunnerDash/FourRunnerDash.ino`. Step by step for a first build: **[docs/build-guide.md](docs/build-guide.md)**.
 
 Want a different look? `theme.h` holds the colours and styles, and on a Mac `tools/Customize Look.command` opens a live preview editor.
 
