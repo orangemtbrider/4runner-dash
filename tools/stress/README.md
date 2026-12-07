@@ -3,7 +3,7 @@
 Runs the dash's real `setup()` and `loop()` on the Mac for simulated days, weeks and months, against fakes for everything outside the board:
 
 - a fake truck (engine, trans and coolant that warm up, climbs that heat the trans, key off/on)
-- a fake ELM327 adapter whose replies are parsed by the **real ELMduino library**
+- a fake ELM327 adapter whose replies are parsed by the **real ELMduino library** (the sketch's own patched copy in `FourRunnerDash/src/ELMduino`)
 - fake Bluetooth (drops, adapter unplugged, slow or silent adapter)
 - a fake touch screen, fake flash storage (counts every write) and a simulated clock (`millis()` can start just before it wraps at 49.7 days)
 
@@ -31,11 +31,11 @@ tools/stress/build/stress_gx470 fuzz --loops 2000000 --seed 3
 | `churn --cycles N` | Bluetooth drops (including mid-reply), adapter unplugged, key off/on, stalls, silent or slow adapter. Checks it recovers each time |
 | `touch --minutes N` | Random taps, holds and off-screen presses on every page, with units flipped mid-reading |
 | `rollover` | Starts 20 minutes before `millis()` wraps, with confirms, the keypad and the trend fit running across the wrap |
-| `values` | Alarm hysteresis near a limit, the trend estimate on flat/noisy/falling temps, fuel economy edge cases, extreme raw values, sensor dropout, stop-and-go flash writes |
+| `values` | Alarm hysteresis near a limit, the trend estimate on flat/noisy/falling temps, fuel economy edge cases, extreme raw values, sensor dropout, stop-and-go flash writes. Regression tests for M2 (chirp cooldown) and L1 (one save per stop) |
 | `nvs --case 0..7` | Start-up with missing, wrong-type or nonsense saved values |
-| `parked` | Key off for 4 hours with the dash still powered |
+| `parked` | Key off for 4 hours with the dash still powered. Regression test for M1: slow probing, grey `KEY OFF?`, dim screen, LED off, quick recovery on key-on or a tap, and a silent ECU with the engine running stays red |
 | `render OUTDIR` | Extreme values on every page, saved as PPM pictures |
-| `elmcrash` | Reproduces finding E1 (ELMduino crash); fails until ELMduino is fixed |
+| `elmcrash` | Regression test for finding E1: malformed and 256-character multi-line replies must not crash ELMduino |
 
 Common options: `--seed N`, `--start-ms N` (the clock at power-on), `--log FILE` (the dash's serial output).
 

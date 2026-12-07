@@ -19,6 +19,8 @@ Alarms (the whole card turns amber/red, on-board LED, optional buzzer; volts in 
 - Coolant: warning at 105 °C, critical at 110 °C
 - Battery below 12.0 V with the engine running (charging problem)
 
+The buzzer chirps once when a reading reaches warning, then stays quiet for 5 minutes (`CHIRP_COOLDOWN_MIN`) even if the reading dips and comes back, so a trans temp hovering at the limit on rolling hills doesn't chirp every few seconds. The card and LED still show the level the whole time, and critical always beeps.
+
 °C/°F and km/h/mph are switched on the screen (INFO > **UNITS**) and remembered. All thresholds are in the **USER SETTINGS** block at the top of `FourRunnerDash.ino`; alarms always work in °C inside. To change a setting for one dash without editing the sketch, put it in `local_config.h` (see below).
 
 ---
@@ -31,9 +33,10 @@ Alarms (the whole card turns amber/red, on-board LED, optional buzzer; volts in 
      `https://espressif.github.io/arduino-esp32/package_esp32_index.json`
    - **Tools > Board > Boards Manager**, search **esp32**, install **"esp32 by Espressif Systems" version 3.3.13** (pick it in the version dropdown). Don't use 4.x: it drops the Bluetooth library this project needs.
 3. Install the libraries using **Tools > Manage Libraries**. Search each one and install it:
-   - **ELMduino** (by PowerBroker2)
    - **GFX Library for Arduino** (by Moon On Our Nation)
    - **XPT2046_Touchscreen** (by Paul Stoffregen)
+
+   ELMduino (by PowerBroker2) comes with the sketch in `src/ELMduino`: version 3.4.1 with two crash fixes, under its MIT licence. You don't need to install it. If you already have it installed, that's fine: the sketch always uses its own copy.
 4. **USB driver (Windows/Mac only, if the board doesn't show up):** the CYD uses a CH340 USB chip. Search "CH340 driver" and install it from the WCH (manufacturer) site.
 
 ## Pick your truck (vehicle profiles)
@@ -141,6 +144,8 @@ Heat is what wears out transmission fluid. The dash counts the minutes the fluid
 - Past the limit, the header shows **TRANS FLUID** and the number turns amber.
 - After a fluid change, tap **ATF CHANGED** then **CONFIRM?** to reset it. (ATF = automatic transmission fluid.)
 
+The total is saved about once a minute while you drive and each time you stop, so a power cut loses at most about a minute.
+
 **The 600-minute limit is a placeholder, not a Toyota number.** Toyota doesn't publish one. Set `TRANS_HEAT_LIMIT_MIN` to what you and your mechanic think is right.
 
 ## Fuel trim watch
@@ -233,7 +238,8 @@ Your VP11 (Android version, PIN `1234`) calls itself **OBDII**. The dash looks f
 ## Is the dash itself working?
 
 - **Heartbeat dot** (top right, left of the status text): blinks with every fresh reading. If it stops blinking, the readings on screen are stale.
-- **Status text** (top right): `ECU OK` (green), `WAITING FOR ECU` (key off), `ECU NOT RESPONDING` (red), `BT CONNECTING` (can't find the adapter).
+- **Status text** (top right): `ECU OK` (green), `WAITING FOR ECU` (key off), `ECU NOT RESPONDING` (red), `KEY OFF?` (grey), `BT CONNECTING` (can't find the adapter).
+- **Key off with the dash still powered** (a 12 V socket that stays live): after 60 s with no answer from the truck and the battery below 13.2 V (not charging), the dash shows a grey `KEY OFF?`, dims the screen, turns the board light off and only asks the truck once every 30 s instead of several times a second. In between it reads the battery from the adapter itself (which doesn't touch the truck), so the battery reading stays on screen. Start the engine and it's back within about 15 s (it sees the alternator charging); with the key on and the engine off, within about 30 s. Tap the screen to make it ask straight away. If the engine is running (13.2 V or more) and the truck stops answering, it stays on the red `ECU NOT RESPONDING` instead. The settings are `KEYOFF_AFTER_S`, `KEYOFF_PROBE_S` and `BRIGHT_KEYOFF`.
 - **Board light:** green only while the truck is answering. It turns blue while the dash looks for the adapter, the same as at power-on.
 - **Freeze protection:** if the dash ever locks up for 90 seconds, it restarts itself and shows "Restarted after a freeze". Your odometer and oil settings are kept; the trip max resets.
 - **Tiles** show `--` when there's no reading from the last 10 seconds, so an old number never lingers (for example after key-off). **N/A** only means the truck itself says it doesn't have that reading.

@@ -129,6 +129,7 @@ struct Truck {
   bool hasExt = TRUCK_CAN;
   bool hasMaf = true;
   bool bank2 = true;
+  bool ecuDead = false;                 // engine runs but the ECU doesn't answer (a fault)
   double keyOnAt = 0;
   float ambient = 10;
   // Overrides for the values scenario: NAN = use the drive model
@@ -241,7 +242,7 @@ static void checkCommand(const std::string &c) {
   fail(k, "sent '" + c + "'");
 }
 
-static bool avoidElmColonCrash = true;
+static bool avoidElmColonCrash = false;   // E1 is fixed: fuzz with every reply
 static std::string injectOnce;
 static std::string hex2(int v) { char b[4]; snprintf(b, sizeof b, "%02X", v & 0xFF); return b; }
 static int clampi(float v, int lo, int hi) { return (int)std::max((float)lo, std::min((float)hi, roundf(v))); }
@@ -266,6 +267,7 @@ static std::string answer(const std::string &c, int &latencyMs) {
     if (c.rfind("ATSH", 0) == 0) { ad.header = c.substr(4); return "OK"; }
     return "OK";
   }
+  if (truck.ecuDead) { latencyMs = irand(200, 600); return "NO DATA"; }
   if (!truck.keyOn) {
     latencyMs = TRUCK_CAN ? irand(80, 200) : irand(300, 4500);
     if (TRUCK_CAN) return irand(0, 9) ? "NO DATA" : "CAN ERROR";
@@ -532,7 +534,7 @@ static void bootDash() {
 // Checks that fail because of a finding already in docs/stress-test-2026-12.md.
 // They print KNOWN instead of FAIL, so the suite stays green until something new breaks.
 static bool isKnown(const std::string &check) {
-  return check == "trend: no 'C in ~N min' on flat, noisy or falling temps";   // finding L1
+  return check == "trend: no 'C in ~N min' on flat, noisy or falling temps";   // finding L2
 }
 
 static void report(const char *scenario) {
@@ -708,6 +710,10 @@ static void scnValues() {
   chirps = 0;
   runFor(30 * 60, []() { truck.force[P_TRANS] = TRANS_WARN_C + urand(-3, 3); });
   info(fmt("chirps with trans at %d +-3 C for 30 min: %ld", TRANS_WARN_C, chirps));
+  // Regression for finding M2: one chirp per CHIRP_COOLDOWN_MIN at most
+  long maxChirps = 30 / CHIRP_COOLDOWN_MIN + 1;
+  if (chirps > maxChirps) fail("alarms: chirp cooldown holds with +-3 C swings (M2)", fmt("%ld chirps in 30 min, limit %ld", chirps, maxChirps));
+  else pass("alarms: chirp cooldown holds with +-3 C swings (M2)");
   // 2) Trend: flat, noisy-flat, falling: never "in ~N min"
   const char *names[3] = { "flat", "noisy", "falling" };
   for (int k = 0; k < 3; k++) {
@@ -757,6 +763,9 @@ static void scnValues() {
   truck.force.clear();
   long w1 = 0; for (auto &kv : nvs.writes) w1 += kv.second;
   info(fmt("flash writes in 1 h of stop-and-go (stop every 12 s, trans 104 C): %ld", w1 - w0));
+  // Regression for finding L1: about one save per stop (300 stops) plus one a minute
+  if (w1 - w0 > 800) fail("flash: at most one save per stop in stop-and-go (L1)", fmt("%ld writes in 1 h", w1 - w0));
+  else pass("flash: at most one save per stop in stop-and-go (L1)");
 }
 
 static void scnNvs(int c) {
@@ -780,19 +789,22 @@ static void scnNvs(int c) {
   pass(fmt("nvs: case %d starts, connects and shows every page", c));
 }
 
-// Finding E1: ELMduino's multi-line parser reads through a null pointer when the
-// reply's last line has a ':' but no carriage return before the '>' prompt
-// (bytes lost on the Bluetooth link, or a non-standard adapter). On the board
-// that is a LoadProhibited panic and a reboot.
+// Finding E1 (fixed): ELMduino's multi-line parser read through a null pointer
+// when the reply's last line had a ':' but no carriage return before the '>'
+// prompt, and a 256-character line could overrun its line buffer. Both replies
+// are sent here; the dash must keep running and keep its readings coming.
 static void scnElmCrash() {
   bootDash();
   keyOn();
   recovers(120, "first connect");
-  printf("Sending the reply \"0:4105\" with no carriage return before '>' ...\n");
-  fflush(stdout);
-  injectOnce = "0:4105";
-  runFor(5);
-  printf("RESULT PASS | elmcrash: survived (ELMduino fixed?)\n");
+  const std::string longLine = "0:" + std::string(ELM_PAYLOAD_LEN - 2, 'A');
+  for (const std::string &r : { std::string("0:4105"), std::string("00F\r0:61D9"), longLine }) {
+    injectOnce = r;
+    runFor(5);
+    if (!injectOnce.empty()) fail("elmcrash: malformed multi-line replies are survived", "reply was never sent");
+    recovers(60, "after a malformed multi-line reply");
+  }
+  pass("elmcrash: malformed multi-line replies are survived");
 }
 
 // Parked with the key off while the dash stays powered (an always-on 12 V socket):
@@ -807,11 +819,46 @@ static void scnParked() {
   long w0 = 0; for (auto &kv : nvs.writes) w0 += kv.second;
   runFor(4 * 3600);
   long w1 = 0; for (auto &kv : nvs.writes) w1 += kv.second;
+  double perHour = (ad.cmds - c0) / ((nowS() - t0) / 3600);
   info(fmt("parked 4 h, key off: %.0f adapter requests per hour, %ld flash writes, status '%s', backlight duty %d",
-           (ad.cmds - c0) / ((nowS() - t0) / 3600), w1 - w0, shownStatus.c_str(), backlight));
+           perHour, w1 - w0, shownStatus.c_str(), backlight));
   pass("parked: runs 4 h key-off without faults");
+  // Regressions for finding M1: slow probing, neutral status, dim screen, LED off
+  const char *k = "key off: probe every KEYOFF_PROBE_S, neutral status, dim, LED off (M1)";
+  // two requests per interval: the ECU probe and the adapter's own volts (ATRV)
+  if (perHour > 2 * 3600.0 / KEYOFF_PROBE_S * 1.25) fail(k, fmt("%.0f requests per hour", perHour));
+  if (!rd[P_VOLTS].valid) fail(k, "battery volts not shown while parked");
+  if (shownStatus != "KEY OFF?") fail(k, std::string("status '") + shownStatus.c_str() + "'");
+  if (backlight > BRIGHT_KEYOFF) fail(k, fmt("backlight %d", backlight));
+  if (ledDuty[0] != 255 || ledDuty[1] != 255 || ledDuty[2] != 255) fail(k, fmt("LED duty %d %d %d", ledDuty[0], ledDuty[1], ledDuty[2]));
+  pass(k);
+  // Key back on: back within one probe interval plus the K-line wake-up
   keyOn();
-  recovers(150, "key on after parking");
+  double t1 = nowS();
+  if (recovers(KEYOFF_PROBE_S + 15, "key on after parking")) info(fmt("key on to live readings: %.1f s", nowS() - t1));
+  // A tap while parked asks straight away
+  keyOff(); runFor(KEYOFF_AFTER_S + 120);
+  keyOn(); tapAt(nowS() + 0.5, 160, 100);
+  t1 = nowS();
+  if (recovers(15, "tap after key on")) info(fmt("key on + tap to live readings: %.1f s", nowS() - t1));
+  // Engine running but the ECU silent is a fault, not a parked truck: keep polling, red status
+  truck.ecuDead = true;
+  runFor(KEYOFF_AFTER_S + 60);
+  const char *f = "key off: a silent ECU with the engine running is not treated as key off (M1)";
+  if (keyOffQuiet() || shownStatus != "ECU NOT RESPONDING") fail(f, std::string("status '") + shownStatus.c_str() + "'");
+  else pass(f);
+  truck.ecuDead = false;
+  recovers(30, "ECU answers again");
+  // Parked and quiet, then the engine starts but the ECU stays silent: the volts probe sees
+  // the alternator and the dash leaves KEY OFF? for the red fault within one probe interval
+  keyOff(); runFor(KEYOFF_AFTER_S + 120);
+  truck.ecuDead = true; keyOn();
+  runFor(KEYOFF_PROBE_S + 15);
+  const char *g = "key off: an engine started with a silent ECU leaves KEY OFF? for the red fault (M1)";
+  if (keyOffQuiet() || shownStatus != "ECU NOT RESPONDING") fail(g, std::string("status '") + shownStatus.c_str() + "'");
+  else pass(g);
+  truck.ecuDead = false;
+  recovers(30, "ECU answers again");
 }
 
 static void savePPM(const char *path) {
@@ -888,7 +935,7 @@ int main(int argc, char **argv) {
   else if (scn == "nvs") scnNvs(n < 0 ? 0 : n);
   else if (scn == "render") scnRender(out);
   else if (scn == "parked") scnParked();
-  else if (scn == "elmcrash") { scnElmCrash(); return 0; }
+  else if (scn == "elmcrash") scnElmCrash();
   else { fprintf(stderr, "unknown scenario\n"); return 2; }
   if (scn == "drive") {
     nvsReport(drivingS / 3600);

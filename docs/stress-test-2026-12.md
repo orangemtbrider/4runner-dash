@@ -21,10 +21,10 @@ It is built with AddressSanitizer and UndefinedBehaviorSanitizer, so any memory 
 
 | # | Severity | Finding | Fix size |
 |---|---|---|---|
-| E1 | **High** | ELMduino crashes the board on one kind of malformed reply. The board reboots, and a stuck adapter could reboot it on every poll | Small (2 lines in a library copy) |
-| M1 | Medium | With the key off and the dash still powered, it polls forever. On CAN trucks that's about 9 requests a second all night, and the screen shows a red "ECU NOT RESPONDING" | Medium |
-| M2 | Medium | A trans temp swinging more than 2 °C around a limit chirps every few seconds (132 to 368 chirps in 30 minutes) | Small |
-| L1 | Low | Flash is written about once a second while stopped with hot trans fluid (about 2,100 to 2,400 writes per hour in stop-and-go) | Small |
+| E1 | **High** · fixed | ELMduino crashes the board on one kind of malformed reply. The board reboots, and a stuck adapter could reboot it on every poll | Small (2 lines in a library copy) |
+| M1 | Medium · fixed | With the key off and the dash still powered, it polls forever. On CAN trucks that's about 9 requests a second all night, and the screen shows a red "ECU NOT RESPONDING" | Medium |
+| M2 | Medium · fixed | A trans temp swinging more than 2 °C around a limit chirps every few seconds (132 to 368 chirps in 30 minutes) | Small |
+| L1 | Low · fixed | Flash is written about once a second while stopped with hot trans fluid (about 2,100 to 2,400 writes per hour in stop-and-go) | Small |
 | L2 | Low | The trend estimate can show "105° in ~N min" on flat but very noisy readings | Small |
 | L3 | Low | Nonsense saved values (from a bug or a downgrade) are used as-is: no crash, but silly numbers | Small |
 | L4 | Low | During CODES > READ with the key off, the screen freezes and ignores taps for up to about 30 s | Medium |
@@ -72,7 +72,7 @@ if (end == NULL || *(end + 1) == '\0') start = NULL; else start = end + 1;
 ```
 Optionally, also report it upstream; posting an issue needs your OK.
 
-**Test:** `elmcrash` fails today and passes once fixed. The fuzz scenario steers around this one trigger so it can find other bugs.
+**Test:** `elmcrash` failed before the fix and passes now. The fuzz scenario no longer steers around this trigger.
 
 ## M1 (Medium): key off, dash still powered → it keeps working the truck all night
 
@@ -192,4 +192,39 @@ Normal driving: about 168 writes per hour, almost all of them the odometer every
 
 ## Fixes made in this branch
 
-None to the firmware. Every finding changes behaviour, so each is left for your OK. The branch adds only the harness (`tools/stress/`), this report and a `.gitignore` line for the harness's build folder.
+The findings above describe the firmware as it was (main at 7620048). On 2026-12-07 Alex approved fixing E1, M1, M2 and L1. L2 to L5 are unchanged.
+
+| # | Fix | Regression test (all 7 profiles pass) |
+|---|---|---|
+| E1 | A copy of ELMduino 3.4.1 (MIT, licence kept) in `FourRunnerDash/src/ELMduino/`, included as `"src/ELMduino/ELMduino.h"`. Two fixes in `parseMultiLineResponse()`, marked `HAKARI PATCH`: the null-pointer read, and a second bug the test then found. A 256-character line wrote one byte past its buffer (`PAYLOAD_LEN` is 256 on the GX470 and 4th-gen V8). Owners no longer install ELMduino separately | `elmcrash` sends the crashing reply, a variant of it, and a 256-character line, then requires live readings again. The unpatched library fails at `ELMduino.cpp:2676`; with only the first fix it fails with "index 256 out of bounds" |
+| M1 | After `KEYOFF_AFTER_S` (60 s) with no ECU answer **and** the battery below 13.2 V, the dash goes quiet. Every 15 s it alternates an ECU probe (coolant) with a battery read from the adapter (ATRV, which never touches the truck's bus). Other effects: a grey `KEY OFF?` status, the backlight capped at `BRIGHT_KEYOFF` (15), the LED off, and background code jobs wait. READ/CLEAR still run. Any ECU answer, or 13.2 V or more, restores full polling, and a tap probes the ECU at once. An ECU that goes silent with the engine running (13.2 V or more) stays a red `ECU NOT RESPONDING` | `parked` checks: at most 300 requests an hour, `KEY OFF?`, backlight ≤ `BRIGHT_KEYOFF`, LED off and volts still shown. It also checks key-on and tap recovery, that a silent ECU with the engine running stays red, and that an engine started with a silent ECU leaves `KEY OFF?` |
+| M2 | After a warning chirp, no more warning chirps for `CHIRP_COOLDOWN_MIN` (5 min). The card colour and LED still follow the level, and critical always beeps. Why 5: it stops chirps every few seconds on rolling hills, while a second climb a few minutes later still gets its own chirp | `values`: at most 30 / 5 + 1 = 7 chirps in 30 min of ±3 °C swings |
+| L1 | Heat minutes are saved once per stop plus every 60 s of new heat, not every second while stopped | `values`: at most 800 flash writes in 1 h of stop-and-go |
+
+While writing the M1 test, two problems in the first version of the fix turned up and were fixed:
+- A tap made while a key-off probe was still waiting for its reply was lost.
+- With no battery reads while quiet, an engine started with a silent ECU stayed grey instead of turning red.
+
+**Results after the fixes** (full `run_all.sh`, 2026-12-07; the run includes the 52-day drive across the `millis()` wrap):
+
+| | Before | After |
+|---|---|---|
+| Key off, requests per hour | 1,550 (K-line) to 33,000 (CAN) | 240 on every profile (half are adapter-only battery reads); 0 flash writes in 4 h |
+| Key on to live readings | — | 1.3–1.7 s (CAN and K-line no-trans profiles), 14.9 s on the two K-line profiles with trans; tap after key-on 1.0–2.6 s |
+| Chirps, trans at 105 ±3 °C for 30 min | 132–368 | 0–6 |
+| Flash writes, 1 h stop-and-go with hot trans | 2,100–2,400 | 300–598 |
+| `elmcrash` | crash | pass |
+
+Totals for the run:
+- 747.6 million loop passes, 7.4 million adapter commands, about 2,633 simulated hours.
+- 306 checks pass. The only non-pass is the known L2 trend check.
+- The read-only rule held for every command.
+
+Fewer commands than the first run, because parked dashes now go quiet.
+
+**Other checks:**
+- `tests/run_tests.sh`: 0 failures.
+- The simulator's default screens are byte-identical to main 7620048.
+- All 7 profiles compile for the board with no errors: about 1.24 MB each (1,236,898–1,240,150 bytes), 39% of Huge APP or 61% of a No FS 2 MB slot, with 62,196 bytes of globals.
+
+**Not done:** nothing has been flashed or tried in a truck. The key-off behaviour, especially the 13.2 V threshold against each truck's resting and charging voltage, should be checked on a real socket that stays live. The fixes haven't been offered upstream to ELMduino.
