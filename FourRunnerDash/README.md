@@ -1,4 +1,4 @@
-# 4Runner Dash: setup guide
+# Hakari Gauge: setup guide
 
 ESP32 "Cheap Yellow Display" (DIYmalls ESP32-2432S028R) + Veepeak VP11 for a 1999 Toyota 4Runner.
 

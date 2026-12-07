@@ -15,3 +15,6 @@ tools/look/backups/
 
 # Personal per-dash settings
 FourRunnerDash/local_config.h
+
+# unslop-anything working files
+.unslop-anything/

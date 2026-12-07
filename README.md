@@ -1,4 +1,6 @@
-# 4Runner Dash
+# Hakari Gauge
+
+*Hakari (秤) is Japanese for a measuring scale.*
 
 A plug-in touchscreen dash for older K-line Toyota trucks, built from about $60 CAD of off-the-shelf parts. It shows the **transmission fluid temperature** the factory gauges never show, plus engine data, trouble codes and maintenance tracking. It turns on with the key and runs on its own, with no phone and no internet.
 
