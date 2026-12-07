@@ -127,6 +127,9 @@ int main(){
   { bool ok = glyphFor(FONT_SMALL,'a') == glyphFor(FONT_SMALL,'A') && glyphFor(FONT_SMALL,'A')
               && !glyphFor(FONT_BIG,'Z') && glyphFor(FONT_MED,'\xb0') && glyphFor(FONT_BIG,'\xb0') && !glyphFor(FONT_MED,0);
     if (!ok) fails++; printf("%s glyphFor: lower case maps to capitals, degree sign present, missing chars null\n", ok?"PASS":"FAIL"); }
+  { const SFont *f[2] = { &FONT_MED, &FONT_MED }; const char ch[2] = { 'C', 'F' }; bool ok = true;   // units after a hero temp
+    for (int i = 0; i < 2; i++) if (!glyphFor(*f[i], ch[i])) ok = false;
+    if (!ok) fails++; printf("%s glyphFor: FONT_MED has C and F for the temperature unit\n", ok?"PASS":"FAIL"); }
   { struct { const SFont *f; const char *s; int track, want; } c[] = { {&FONT_MED,"8",0,10},{&FONT_MED,"88",0,20},
       {&FONT_MED,"88",2,22},{&FONT_MED,"",0,0},{&FONT_BIG,"Z",0,48/3} };
     for (auto &k : c) { int got = smoothWidth(*k.f, k.s, k.track); if (got != k.want) fails++;
@@ -148,6 +151,87 @@ int main(){
     for (auto &k : c) { uint8_t r, g, b; rainbowRGB(k.ms, 6000, k.lvl, r, g, b);
       bool ok = abs(r - k.r) <= 1 && abs(g - k.g) <= 1 && abs(b - k.b) <= 1 && (r + g + b > 0); if (!ok) fails++;
       printf("%s rainbowRGB %ums lvl %d got %d,%d,%d want %d,%d,%d\n", ok?"PASS":"FAIL", k.ms, k.lvl, r, g, b, k.r, k.g, k.b); } }
+  // --- MAF reading: (256A + B) / 100 g/s
+  { float v = -1; int got = decodeReply(F_MAF, "4110", 2, "41100190", v); bool ok = got == 1 && fabsf(v - 4.0f) < 0.001f; if(!ok) fails++;
+    printf("%s decodeReply MAF 0x0190 = 4.00 g/s     got %d (%.2f)\n", ok?"PASS":"FAIL", got, v);
+    got = decodeReply(F_MAF, "4110", 2, "411001", v); ok = got == 0; if(!ok) fails++;
+    printf("%s decodeReply MAF cut short rejected    got %d\n", ok?"PASS":"FAIL", got); }
+  // --- Toyota 21D9 trans temps: data bytes after 61D9, E,F = pan, G,H = converter, C = value/256 - 40
+  { struct { const char *name, *p; int want; float pan, tc; } c[] = {
+      {"pan 79.5, converter 89.9","61D900000000780082800000", 2, 79.467f, 89.920f},
+      {"after SEARCHING",         "SEARCHING...61D90000000078008280", 2, 79.467f, 89.920f},
+      {"short reply: pan only",   "61D9000000007800",         1, 79.467f, 0},
+      {"converter all zero",      "61D9000000007800000000",   1, 79.467f, 0},
+      {"pan all zero = no data",  "61D9000000000000",         -1, 0, 0},
+      {"refusal 7F2112",          "7F2112",                   0, 0, 0},
+      {"mode 01 reply",           "41B48C",                   0, 0, 0},
+      {"too short for pan",       "61D900000000",             0, 0, 0},
+      {"empty",                   "",                         0, 0, 0} };
+    for (auto &k : c) { float pan = -999, tc = -999; int got = decodeToyotaExt(k.p, 4, 6, pan, tc);
+      bool ok = got == k.want && (got < 1 || fabsf(pan - k.pan) < 0.01f) && (got < 2 || fabsf(tc - k.tc) < 0.01f); if(!ok) fails++;
+      printf("%s decodeToyotaExt %-24s got %d (%.1f, %.1f) want %d\n", ok?"PASS":"FAIL", k.name, got, got>0?pan:0, got>1?tc:0, k.want); }
+    // The decode equals the published Torque formula, F = ((E*256+F)*7/100-400)/10, converted to C;
+    // the one-source value/256 - 40 variant stays within 1 C of it from 0 to 160 C
+    bool ok = true, near = true; for (int raw = 40*256; raw <= 200*256; raw += 37) {
+      char p[32]; snprintf(p, sizeof p, "61D900000000%04X0000", raw); float pan, tc; decodeToyotaExt(p, 4, 6, pan, tc);
+      float tf = (raw * 7.0f / 100 - 400) / 10; if (fabsf((tf - 32) * 5 / 9 - pan) > 0.01f) ok = false;
+      if (fabsf(raw / 256.0f - 40 - pan) > 1.0f) near = false; }
+    if(!ok) fails++; printf("%s 21D9 decode = Torque F formula in C (0-160 C)\n", ok?"PASS":"FAIL");
+    if(!near) fails++; printf("%s 21D9 /256 - 40 variant within 1 C of it\n", near?"PASS":"FAIL"); }
+  // --- isCan11: ATDPN replies
+  { struct { const char *p; bool want; } c[] = { {"A6",true},{"6",true},{"A8",true},{"8",true},{"A3",false},{"3",false},
+      {"A7",false},{"5",false},{"",false},{"A",false},{"61",false},{"?",false} };
+    for (auto &k : c) { bool got = isCan11(k.p); if (got != k.want) fails++;
+      printf("%s isCan11 [%s] got %d want %d\n", got==k.want?"PASS":"FAIL", k.p, got, k.want); } }
+  // --- OBDLink names match by prefix
+  { struct { const char *n; bool want; } c[] = { {"OBDLink LX",true},{"obdlink",true},{"OBDLINK MX+",true},{"OBDLIN",false},{"My OBDLink",false} };
+    for (auto &k : c) { bool got = isObdName(k.n); if (got != k.want) fails++;
+      printf("%s isObdName [%s] got %d want %d\n", got==k.want?"PASS":"FAIL", k.n, got, k.want); } }
+  // --- Units
+  { struct { const char *name; double got, want, tol; } c[] = {
+      {"cToF 105 C = 221 F",       cToF(105), 221, 0.01},  {"cToF -40 = -40", cToF(-40), -40, 0.01},
+      {"cToF 120 C = 248 F",       cToF(120), 248, 0.01},
+      {"kmToMi 100 km/h = 62.14",  kmToMi(100), 62.137, 0.01}, {"kmToMi 0", kmToMi(0), 0, 0.0001},
+      {"150,000 mi typed, shown back", (double)metresToUnits(150000 * 1609.344, true), 150000, 0},
+      {"1,608 m = 0 mi",           (double)metresToUnits(1608, true), 0, 0},
+      {"150,001 mi saved as rounded m", (double)metresToUnits(lround(150001 * 1609.344), true), 150001, 0},
+      {"1,234,567 m = 1,234 km",   (double)metresToUnits(1234567, false), 1234, 0},
+      {"999,999 mi fits a uint32 m", (double)metresToUnits((uint32_t)lround(999999 * 1609.344), true), 999999, 0},
+      {"oil 8,047 km = 5,000 mi",  (double)kmToUnits(8047, true), 5000, 0},
+      {"oil 300 km left = 186 mi", (double)kmToUnits(300, true), 186, 0},
+      {"overdue -300 km = -186 mi",(double)kmToUnits(-300, true), -186, 0},
+      {"km stay km",               (double)kmToUnits(500, false), 500, 0} };
+    for (auto &k : c) { bool ok = fabs(k.got - k.want) <= k.tol; if (!ok) fails++;
+      printf("%s %-34s got %.3f want %.3f\n", ok?"PASS":"FAIL", k.name, k.got, k.want); } }
+  // --- Fuel economy
+  { struct { const char *name; double got, want, tol; } c[] = {
+      {"10 g/s MAF = 3.31 L/h",          fuelRateLph(10), 10.0 / 14.7 / 739.3 * 3600, 0.001},
+      {"3.31 L/h at 100 km/h = 3.31 L/100", lPer100(fuelRateLph(10), 100), 3.3124, 0.001},
+      {"stopped: no L/100",              lPer100(2.0f, 0), -1, 0},
+      {"10 L/100 km = 23.52 mpg",        l100ToMpg(10), 23.5215, 0.001},
+      {"no L/100 = 0 mpg",               l100ToMpg(-1), 0, 0},
+      // The textbook formula MPG = 7.107 x km/h / MAF (g/s) uses the same 14.7 and 6.17 lb/gal
+      {"matches MPG = 7.107 x VSS / MAF", l100ToMpg(lPer100(fuelRateLph(25), 90)), 7.107 * 90 / 25, 0.03},
+      {"4.5 L V8 idling-ish 5 g/s = 1.66 L/h", fuelRateLph(5), 1.656, 0.005} };
+    for (auto &k : c) { bool ok = fabs(k.got - k.want) <= k.tol; if (!ok) fails++;
+      printf("%s %-36s got %.4f want %.4f\n", ok?"PASS":"FAIL", k.name, k.got, k.want); } }
+  // --- New things that must fit on screen
+  { struct { const SFont *f; const char *s; int track, max; } c[] = {
+      {&FONT_MED,"120",0,70} /* mph in the strip */, {&FONT_MED,"248\xb0",0,70} /* F in the strip */, {&FONT_MED,"99.9",0,70},
+      {&FONT_SMALL,"KM/H",1,70},{&FONT_SMALL,"MPH",1,70},{&FONT_SMALL,"T/C",1,70},{&FONT_SMALL,"LTFT B1",1,70},{&FONT_SMALL,"LOAD",1,70},
+      {&FONT_SMALL,"GX470",2,70},{&FONT_SMALL,"TACOMA",2,70},{&FONT_SMALL,"4RUNNER",2,70},{&FONT_SMALL,"LC80",2,70} };
+    for (auto &k : c) { int w = smoothWidth(*k.f, k.s, k.track); bool ok = w <= k.max; if (!ok) fails++;
+      printf("%s fits [%s] %d px (max %d)\n", ok?"PASS":"FAIL", k.s, w, k.max); }
+    // hero number + unit: volts and fuel economy (122 px from the pen start)
+    int w = smoothWidth(FONT_BIG, "15.9", 0) + 3 + smoothWidth(FONT_MED, "V", 0); bool ok = w <= 122; if (!ok) fails++;
+    printf("%s hero volts [15.9V] is %d px (max 122)\n", ok?"PASS":"FAIL", w);
+    w = smoothWidth(FONT_BIG, "99.9", 0); ok = w <= 122; if (!ok) fails++;
+    printf("%s hero economy [99.9] is %d px (max 122)\n", ok?"PASS":"FAIL", w);
+    // hero top line: label on the left, trip distance on the right, 116 px between them
+    w = smoothWidth(FONT_SMALL, "TRIP AVG", 1) + 8 + smoothWidth(FONT_SMALL, "9999 MI", 1); ok = w <= 116; if (!ok) fails++;
+    printf("%s hero top [TRIP AVG .. 9999 MI] is %d px (max 116)\n", ok?"PASS":"FAIL", w);
+    w = smoothWidth(FONT_SMALL, "L/100 KM", 1); ok = w <= 116; if (!ok) fails++;
+    printf("%s hero top [L/100 KM] is %d px (max 116)\n", ok?"PASS":"FAIL", w); }
   printf("%d failure(s)\n", fails);
   return fails;
 }

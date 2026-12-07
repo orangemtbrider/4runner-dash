@@ -51,5 +51,7 @@ struct HardwareSerialStub : public Print {
   void begin(long) {}
   size_t write(uint8_t) override { return 1; }
   int printf(const char *, ...) { return 0; }
+  int available() { return 0; }   // nothing typed on the simulator's serial port
+  int read() { return -1; }
 };
 extern HardwareSerialStub Serial;

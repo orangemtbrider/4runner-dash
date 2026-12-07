@@ -1,13 +1,13 @@
 # Hakari Gauge: setup guide
 
-ESP32 "Cheap Yellow Display" (DIYmalls ESP32-2432S028R) + Veepeak VP11 for a 1999 Toyota 4Runner.
+ESP32 "Cheap Yellow Display" (DIYmalls ESP32-2432S028R) + Veepeak VP11 for older Toyota trucks. Built and tested on a 1999 Toyota 4Runner automatic; other trucks are set up with a **vehicle profile** (see [Pick your truck](#pick-your-truck-vehicle-profiles)).
 
 ## What it shows
 
 | Page  | Shows |
 |-------|-------|
-| MAIN  | Two big cards: trans temp and coolant temp (each with this trip's max and a gauge bar). Strip below: RPM, speed (km/h), battery volts, intake air temp |
-| FUEL  | Two big cards: long-term fuel trim bank 1 and 2 (bar grows left/right from the centre mark, full at 25 %). Strip below: short-term trims B1/B2, throttle %, engine load % |
+| MAIN  | Two big cards: trans temp and coolant temp (each with this trip's max and a gauge bar). Strip below: RPM, speed (km/h or mph), battery volts, intake air temp. On trucks with no trans temp the big cards are coolant and battery volts, and the strip shows engine load instead. GX470 / 4th-gen V8: the strip's last cell is the torque converter temp (T/C) |
+| FUEL  | If the truck reports airflow (MAF): two big cards with fuel economy now and this trip's average (L/100 km or mpg); strip below: long- and short-term fuel trims, both banks. Without MAF: long-term trims bank 1 and 2 in the big cards (bar grows left/right from the centre mark, full at 25 %), strip: short-term trims B1/B2, throttle %, engine load % |
 | CODES | Read stored and pending check-engine codes plus the freeze frame, clear codes (two-tap confirm) |
 | MAINT | Oil change reminder, trans fluid heat minutes, thermostat check, fuel trim watch |
 | INFO  | Battery check, screen brightness mode, speed correction, which readings your truck supports |
@@ -19,7 +19,7 @@ Alarms (the whole card turns amber/red, on-board LED, optional buzzer; volts in 
 - Coolant: warning at 105 °C, critical at 110 °C
 - Battery below 12.0 V with the engine running (charging problem)
 
-All thresholds and units are in the **USER SETTINGS** block at the top of `FourRunnerDash.ino`. Set `USE_FAHRENHEIT` to `true` for °F.
+°C/°F and km/h/mph are switched on the screen (INFO > **UNITS**) and remembered. All thresholds are in the **USER SETTINGS** block at the top of `FourRunnerDash.ino`; alarms always work in °C inside. To change a setting for one dash without editing the sketch, put it in `local_config.h` (see below).
 
 ---
 
@@ -36,6 +36,18 @@ All thresholds and units are in the **USER SETTINGS** block at the top of `FourR
    - **XPT2046_Touchscreen** (by Paul Stoffregen)
 4. **USB driver (Windows/Mac only, if the board doesn't show up):** the CYD uses a CH340 USB chip. Search "CH340 driver" and install it from the WCH (manufacturer) site.
 
+## Pick your truck (vehicle profiles)
+
+The sketch is set up for a '99–'02 4Runner automatic out of the box. For any other truck, create a file called `local_config.h` in the `FourRunnerDash` folder and pick a profile in it, for example:
+
+```cpp
+#include "profiles/gx470.h"
+```
+
+The profiles (`4runner_3rdgen_auto`, `4runner_3rdgen_no_trans`, `tacoma_1stgen_auto`, `tacoma_1stgen_no_trans`, `gx470`, `4runner_4thgen_v8`, `landcruiser_80`), what each one changes and ready-made `local_config.h` templates (units on first power-on, adapter address, oil interval) are in [`profiles/README.md`](profiles/README.md). `local_config.h` is never shared on GitHub, so each dash can have its own.
+
+Only the '99 4Runner automatic has been tested on a real truck. The GX470 and 4th-gen 4Runner trans temps use a different, Toyota-specific request that owners have published but that hasn't been checked on one of those trucks for this project yet.
+
 ## 2. Upload to the board
 
 1. Plug the board in by its **micro-USB** port with a data cable. On the two-USB version of this board, the USB-C port doesn't work with USB-C-to-USB-C cables or chargers.
@@ -46,8 +58,9 @@ All thresholds and units are in the **USER SETTINGS** block at the top of `FourR
    - **Partition Scheme:** **Huge APP (3MB No OTA/1MB SPIFFS)**. This is required: Bluetooth makes the program too big for the default.
    - **Upload Speed:** **460800**. The default 921600 fails on this board.
    - **Port:** the board's USB port (shows as `usbserial`)
-5. Click **Upload** (→). If it stalls at "Connecting...", hold the **BOOT** button on the board until upload starts.
-6. The screen should show "4RUNNER DASH / Connecting...".
+5. If it isn't a '99–'02 4Runner automatic, set up `local_config.h` first (see **Pick your truck** above).
+6. Click **Upload** (→). If it stalls at "Connecting...", hold the **BOOT** button on the board until upload starts.
+7. The screen should show "4RUNNER DASH / Connecting...". With the serial monitor open (115200 baud), it prints `Vehicle profile: ...` at power-on.
 
 ## 3. First test in the truck
 
@@ -65,7 +78,9 @@ Toyota's trans temp code (mode 01 PID B4) is unofficial. It's the same one ScanG
 - On a cold start, trans temp should lag behind coolant.
 - In stop-and-go traffic or towing, it should climb independently of coolant.
 
-If it always matches coolant, or shows **N/A**, your ECU isn't reporting it. A manual transmission will always show N/A.
+If it always matches coolant, or shows **N/A**, your ECU isn't reporting it. A manual transmission will always show N/A (use a `no_trans` profile, which puts coolant and volts in the big cards instead).
+
+**GX470 and 4th-gen 4Runner V8 (2005+, CAN):** these use Toyota's mode 21 PID D9 request to the engine computer, as published by owners using Torque Pro and ScanGauge. It's a read-only request, like the others, and it has two sensors: the pan (TRANS card) and the torque converter (**T/C** in the strip). It's **unverified** on these trucks for this project. Check both against Techstream or a ScanGauge if you can. The serial monitor prints every `21D9 reply` so the bytes can be compared. 2003–04 trucks use an older protocol: the dash spots that and asks for mode 01 PID B4 instead. The dash only sends the D9 request when the adapter reports an 11-bit CAN bus, and it sets the adapter back to the normal "all ECUs" address straight after.
 
 ---
 
@@ -95,15 +110,15 @@ The TRANS card's top right shows the hottest the transmission got this trip, e.g
 
 ## Oil change reminder (MAINT page)
 
-A '99 4Runner can't send its odometer reading, so the dash counts kilometres itself from the speed readings.
+A '99 4Runner can't send its odometer reading, so the dash counts the distance itself from the speed readings. Everything on this page follows INFO > **UNITS**: with mph selected, you type and see miles.
 
 **First-time setup (key ON, dash connected):**
-1. MAINT > **SET ODOMETER**, type the reading from your instrument cluster (up to 6 digits), tap **OK**.
+1. MAINT > **SET ODOMETER**, type the reading from your instrument cluster (up to 6 digits, in km or miles to match the units), tap **OK**.
 2. **SET LAST OIL**, type the odometer reading from your last oil change sticker, tap **OK**.
 
 **At each oil change:** MAINT > **OIL CHANGED** > **CONFIRM?** within 5 s.
 
-The header shows **OIL 300 KM** in amber when you're within 500 km, and **OIL DUE** in red once you're past it. The interval (5,000 km) and warning distance are `OIL_INTERVAL_KM` and `OIL_WARN_KM` in the settings block.
+The header shows **OIL 300 KM** (or **OIL 186 MI**) in amber when you're within 500 km, and **OIL DUE** in red once you're past it. The interval (5,000 km unless the profile or `local_config.h` says otherwise) and warning distance are `OIL_INTERVAL_KM` and `OIL_WARN_KM`. They're always set in km: 8047 km is 5,000 miles.
 
 It only counts km (and heat minutes) while the dash is on and connected, so it will slowly fall behind the real odometer. Every month or so, re-enter the real reading with **SET ODOMETER**. Your last oil change stays as it was.
 
@@ -116,7 +131,7 @@ Every trip, the dash watches whether coolant reaches **80 °C** within **15 minu
 - **OK (88 C)**: it warmed up. The number is the highest coolant temp this trip.
 - **CHECK (72 C)**: it didn't warm up in time. The header also shows **THERMOSTAT?** for the rest of the trip.
 
-One CHECK on a -30 °C day could be a fluke. Several in a row means it's worth having the thermostat looked at. The 80 °C figure (`THERMO_OK_C`) is the opening temperature commonly listed for this engine. Check it against your repair manual.
+One CHECK on a -30 °C day could be a fluke. Several in a row means it's worth having the thermostat looked at. The 80 °C figure (`THERMO_OK_C`) comes from the vehicle profile: the 5VZ-FE and 2UZ-FE thermostats open at 80–84 °C per their repair manuals, and the Land Cruiser 80's 1FZ-FE at about 82 °C. Check it against your repair manual.
 
 ## Trans fluid heat minutes
 
@@ -137,6 +152,16 @@ Fuel trim is how much the engine computer is correcting the fuel mix. Long-term 
 
 Once the engine is warm (coolant at least 70 °C), the dash flags a bank if its long-term trim stays beyond **±10%** for 3 readings in a row. The FUEL page tile turns amber, the MAINT page shows something like **CHECK B1+12%**, and the header shows **FUEL TRIM** for the rest of the trip. Fuel trim never beeps. This usually catches a problem before the check-engine light does. ±10% (`FT_WARN_PCT`) is a common mechanic's rule of thumb, not a Toyota spec.
 
+## Fuel economy
+
+If the truck reports its mass air flow sensor (MAF, standard reading 10), the FUEL page shows fuel economy in its two big cards:
+- **L/100 KM** (or **MPG**): right now. Shows `--` below 5 km/h.
+- **TRIP AVG**: since the dash powered on, with the distance it's based on at the top right. It appears after 0.5 km.
+
+It's worked out from the air the engine takes in: fuel used = airflow ÷ 14.7 (the air-to-fuel ratio petrol engines run at when cruising) ÷ 739.3 g per litre (6.17 lb per US gallon). That makes it an **estimate**. It reads a little low under heavy load and on cold starts, when the engine runs richer than 14.7, and E10 petrol burns slightly more than it assumes. Over a tank, compare it with a fill-up and judge for yourself. Bigger tires: set `SPEED_CORRECTION` first, or the distance (and so the economy) is off too. mpg is US gallons.
+
+MAF is read every 2 seconds on the other pages too, so the trip average keeps counting wherever the screen is. On a truck without MAF the FUEL page shows the fuel trims as before. `FUEL_ECONOMY false` turns it off completely.
+
 ## Pending codes
 
 A **pending code** is a fault the engine computer has seen once but hasn't confirmed yet, so the check-engine light isn't on. If it happens again, it usually becomes a stored code and the light comes on.
@@ -150,7 +175,7 @@ A **pending code** is a fault the engine computer has seen once but hasn't confi
 When the engine computer stores a check-engine code, it also saves a snapshot of what the engine was doing at that moment. After **CODES > READ**, if there's a stored code, the bottom of the page shows it, for example:
 
 `Freeze frame for P0171 (when it set):`
-`1726 rpm  88 C  96 km/h  load 45%  LTFT +18%`
+`1726 rpm  88 C  96 km/h  load 45%  LTFT +18%` (in °F and mph if that's what INFO > UNITS is set to)
 
 That tells you whether it happened cold or warm, at idle or on the highway, which is often the clue that points to the cause. Clearing codes clears the freeze frame too.
 
@@ -160,9 +185,11 @@ That tells you whether it happened cold or warm, at idle or on the highway, whic
 
 **Screen.** **SCREEN MODE** cycles **AUTO** (follows the light sensor), **DAY** (always bright) and **NIGHT** (always dim). Your choice is remembered. In AUTO, the board's light sensor isn't very precise, so the page shows its live reading (**LIGHT**, 0 = bright). Note the number in daylight and at dusk, then set `LDR_NIGHT_ABOVE` and `LDR_DAY_BELOW` between them. A red alarm always forces full brightness, and the board's green light turns off at night.
 
-**Speed correction.** If you run bigger or smaller tires than stock, the truck's speed reading is off, and so are the km count for the oil reminder and the thermostat check. Hold a steady speed, compare the SPEED tile with a phone GPS app, and set `SPEED_CORRECTION` to GPS ÷ dash (GPS 100, dash 95 → `1.053`).
+**Units.** **UNITS** cycles °C + km/h → °F + mph → °F + km/h → °C + mph, and the choice is remembered. Temperatures, speed, distances (odometer, oil, keypad), fuel economy and the freeze frame follow it. Alarms don't change: they always work in °C inside. A new dash starts with `USE_FAHRENHEIT` / `USE_MPH` from `local_config.h`.
 
-**Truck scan.** The first time the dash connects, it asks the truck which readings it supports. **TRUCK REPORTS** shows how many of the tile readings it has, and the line below lists any that are missing. Missing ones show N/A and stop being polled, so the rest update faster. It also says whether the truck reports airflow (MAF), which a future fuel economy feature would need. Tap **SCAN TRUCK** to run it again.
+**Speed correction.** If you run bigger or smaller tires than stock, the truck's speed reading is off, and so are the distance count for the oil reminder, fuel economy and the thermostat check. Hold a steady speed, compare the SPEED tile with a phone GPS app, and set `SPEED_CORRECTION` to GPS ÷ dash (GPS 100, dash 95 → `1.053`).
+
+**Truck scan.** The first time the dash connects, it asks the truck which readings it supports. **TRUCK REPORTS** shows how many of the tile readings it has, and the line below lists any that are missing. Missing ones show N/A and stop being polled, so the rest update faster. It also says whether the truck reports airflow (MAF), which fuel economy needs. Tap **SCAN TRUCK** to run it again.
 
 ## Startup animation
 At power-on the dash plays a ~3.3 s intro: a chrome emblem spins in and settles face-on, "4RUNNER" wipes in underneath in slanted chrome letters, and a shine sweeps across. Then it goes to the usual "Starting..." screen. It's drawn live from maths, with no stored pictures. The emblem is a hand-drawn approximation and the letters are original shapes, for this personal dash only.
@@ -191,12 +218,12 @@ Notes:
 
 ## Connecting to the adapter
 
-Your VP11 (Android version, PIN `1234`) calls itself **OBDII**. The dash looks for that name, and also accepts `OBD2` or `VEEPEAK` in any mix of capitals. It never connects to other devices such as an FM transmitter.
+Your VP11 (Android version, PIN `1234`) calls itself **OBDII**. The dash looks for that name, and also accepts `OBD2`, `VEEPEAK`, or any name starting with `OBDLINK` (for OBDLink adapters), in any mix of capitals. It never connects to other devices such as an FM transmitter. An OBDLink adapter is untested with this dash; if it uses a PIN other than 1234, set `OBD_BT_PIN` in `local_config.h`.
 
 **Auto-remember.** Once the adapter has connected and answered, the dash saves its address. From then on it connects straight to it in a few seconds at each power-on, instead of searching for about 20 seconds. If you change adapters, the saved address stops working, so the dash searches again and remembers the new one.
 
 **Picking a device yourself.** If the dash can't find the adapter by name, it lists everything it heard as big buttons:
-- Each button shows the device's name and address. Names that look like an OBD adapter (OBDII, OBD2, VEEPEAK) are blue.
+- Each button shows the device's name and address. Names that look like an OBD adapter (OBDII, OBD2, VEEPEAK, OBDLINK...) are blue.
 - **Tap one to connect.** If it answers as an OBD adapter, the dash remembers it for next time.
 - If you tap something that isn't an adapter (an FM transmitter, say), the connection fails or the adapter setup fails three times, then the dash goes back to searching. It's never remembered.
 - With no tap, the dash searches again after 15 seconds. The countdown is shown at the bottom.
@@ -205,7 +232,7 @@ Your VP11 (Android version, PIN `1234`) calls itself **OBDII**. The dash looks f
 
 ## Is the dash itself working?
 
-- **Heartbeat dot** (top left, next to "4RUNNER"): blinks with every fresh reading. If it stops blinking, the readings on screen are stale.
+- **Heartbeat dot** (top right, left of the status text): blinks with every fresh reading. If it stops blinking, the readings on screen are stale.
 - **Status text** (top right): `ECU OK` (green), `WAITING FOR ECU` (key off), `ECU NOT RESPONDING` (red), `BT CONNECTING` (can't find the adapter).
 - **Board light:** green only while the truck is answering. It turns blue while the dash looks for the adapter, the same as at power-on.
 - **Freeze protection:** if the dash ever locks up for 90 seconds, it restarts itself and shows "Restarted after a freeze". Your odometer and oil settings are kept; the trip max resets.
@@ -215,7 +242,7 @@ Your VP11 (Android version, PIN `1234`) calls itself **OBDII**. The dash looks f
 
 ## Checking the dash's logic (optional)
 
-`tests/run_tests.sh` (next to the `FourRunnerDash` folder) checks the code reader (including refusals and junk replies, which must never read as "no codes"), the clear confirmation, the reply decoder for every reading, the truck-scan decoding, the freeze frame reader, the trans trend math and the one-press-one-tap touch rule on your Mac. You don't need the board or the truck for it.
+`tests/run_tests.sh` (next to the `FourRunnerDash` folder) checks the code reader (including refusals and junk replies, which must never read as "no codes"), the clear confirmation, the reply decoder for every reading, the truck-scan decoding, the freeze frame reader, the trans trend math, the one-press-one-tap touch rule, the °F/mph/miles conversions, the fuel economy maths and the GX470 / 4th-gen trans temp decoder on your Mac. You don't need the board or the truck for it.
 
 ## Clearing codes
 
