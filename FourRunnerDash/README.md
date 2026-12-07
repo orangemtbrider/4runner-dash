@@ -1,0 +1,233 @@
+# 4Runner Dash: setup guide
+
+ESP32 "Cheap Yellow Display" (DIYmalls ESP32-2432S028R) + Veepeak VP11 for a 1999 Toyota 4Runner.
+
+## What it shows
+
+| Page  | Shows |
+|-------|-------|
+| MAIN  | Two big cards: trans temp and coolant temp (each with this trip's max and a gauge bar). Strip below: RPM, speed (km/h), battery volts, intake air temp |
+| FUEL  | Two big cards: long-term fuel trim bank 1 and 2 (bar grows left/right from the centre mark, full at 25 %). Strip below: short-term trims B1/B2, throttle %, engine load % |
+| CODES | Read stored and pending check-engine codes plus the freeze frame, clear codes (two-tap confirm) |
+| MAINT | Oil change reminder, trans fluid heat minutes, thermostat check, fuel trim watch |
+| INFO  | Battery check, screen brightness mode, speed correction, which readings your truck supports |
+
+Numbers and labels use a smooth (anti-aliased) font, Barlow Condensed SemiBold (open font licence, built into the firmware as `font_smooth.h`). The bottom tabs take taps from a little above their words as well, so they're easy to hit while driving; page buttons (READ/CLEAR, the MAINT and INFO buttons) also take taps 10 px above their top edge.
+
+Alarms (the whole card turns amber/red, on-board LED, optional buzzer; volts in the strip turn amber):
+- Trans temp: warning at 105 °C (220 °F), critical at 120 °C (250 °F)
+- Coolant: warning at 105 °C, critical at 110 °C
+- Battery below 12.0 V with the engine running (charging problem)
+
+All thresholds and units are in the **USER SETTINGS** block at the top of `FourRunnerDash.ino`. Set `USE_FAHRENHEIT` to `true` for °F.
+
+---
+
+## 1. Install the software (one time, about 15 min)
+
+1. Install **Arduino IDE 2** from arduino.cc/en/software.
+2. Add ESP32 support:
+   - **File > Preferences > Additional boards manager URLs**, paste:
+     `https://espressif.github.io/arduino-esp32/package_esp32_index.json`
+   - **Tools > Board > Boards Manager**, search **esp32**, install **"esp32 by Espressif Systems" version 3.3.13** (pick it in the version dropdown). Don't use 4.x: it drops the Bluetooth library this project needs.
+3. Install the libraries using **Tools > Manage Libraries**. Search each one and install it:
+   - **ELMduino** (by PowerBroker2)
+   - **GFX Library for Arduino** (by Moon On Our Nation)
+   - **XPT2046_Touchscreen** (by Paul Stoffregen)
+4. **USB driver (Windows/Mac only, if the board doesn't show up):** the CYD uses a CH340 USB chip. Search "CH340 driver" and install it from the WCH (manufacturer) site.
+
+## 2. Upload to the board
+
+1. Plug the board in by its **micro-USB** port with a data cable. On the two-USB version of this board, the USB-C port doesn't work with USB-C-to-USB-C cables or chargers.
+2. Keep the folder named `FourRunnerDash`. Arduino requires the folder and `.ino` file to have the same name.
+3. Open `FourRunnerDash.ino`.
+4. Under **Tools**, set:
+   - **Board:** ESP32 Dev Module
+   - **Partition Scheme:** **Huge APP (3MB No OTA/1MB SPIFFS)**. This is required: Bluetooth makes the program too big for the default.
+   - **Upload Speed:** **460800**. The default 921600 fails on this board.
+   - **Port:** the board's USB port (shows as `usbserial`)
+5. Click **Upload** (→). If it stalls at "Connecting...", hold the **BOOT** button on the board until upload starts.
+6. The screen should show "4RUNNER DASH / Connecting...".
+
+## 3. First test in the truck
+
+1. Plug the VP11 into the OBD port, under the dash on the driver's side.
+2. Turn the key to **ON** (or start the engine).
+3. Power the display from the 12 V USB charger.
+4. It should find "VEEPEAK", say "Starting OBD link", then show the MAIN page. The first readings can take 5–10 seconds because the '99's K-line connection is slow to start.
+5. Header status:
+   - **ECU OK** (green): working
+   - **WAITING FOR ECU**: key probably off
+   - **BT CONNECTING**: can't find the adapter (see troubleshooting)
+
+### Check the trans temp is real
+Toyota's trans temp code (mode 01 PID B4) is unofficial. It's the same one ScanGauge XGauge owners use, and it's reported working on '99+ automatics. Compare it against coolant temp:
+- On a cold start, trans temp should lag behind coolant.
+- In stop-and-go traffic or towing, it should climb independently of coolant.
+
+If it always matches coolant, or shows **N/A**, your ECU isn't reporting it. A manual transmission will always show N/A.
+
+---
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| Upload fails: "sketch too big" | Set Partition Scheme to **Huge APP** |
+| White or blank screen | Check the board is an ESP32-2432S028R (ILI9341). Re-upload. |
+| Colours look like a photo negative | Set `DISPLAY_INVERT` to `true` |
+| Screen upside down | Set `DISPLAY_ROTATION` to `3` |
+| Taps land in the wrong place | Adjust `TOUCH_X_MIN/MAX`, `TOUCH_Y_MIN/MAX`. Open **Tools > Serial Monitor** at 115200 to debug. |
+| Stuck on "BT CONNECTING" | Pair the VP11 with an Android phone to see its exact Bluetooth name and put it in `OBD_BT_NAME`. Or set `USE_OBD_MAC` to `true` and enter its MAC address. |
+| Stuck on "ADAPTER INIT" | Unplug the VP11 for 10 s and replug it. Make sure the key is ON. |
+| Some fuel trim tiles say N/A | Normal if your ECU doesn't report that bank; ignore it. |
+| Choppy RPM | Expected. The K-line only manages a few readings per second, shared across all tiles. |
+
+## Trans temp trend
+
+When trans temp is climbing or falling at least 0.5 °C a minute, a small ▲ or ▼ appears after the TRANS label. It needs about 30 seconds of readings first.
+
+If it's climbing fast enough to reach the next alarm level (105 °C, then 120 °C) within 10 minutes, the TRANS card's top line changes to something like **105° IN ~6 MIN** in amber (the MAX is hidden while it shows). Within 5 minutes, the header shows it too. That's your cue to back off on a long climb or while towing, before the alarm goes off.
+
+## Trip max trans temp
+
+The TRANS card's top right shows the hottest the transmission got this trip, e.g. `MAX 98` (the COOLANT card does the same for coolant). A trip starts when the dash powers on, so it resets each time you turn the key off and on. The MAX text turns amber if the trip ever reached the warning level and red if it reached critical, so you can still see that it ran hot after it cools down. A single odd reading can't set the max: two readings in a row have to agree.
+
+## Oil change reminder (MAINT page)
+
+A '99 4Runner can't send its odometer reading, so the dash counts kilometres itself from the speed readings.
+
+**First-time setup (key ON, dash connected):**
+1. MAINT > **SET ODOMETER**, type the reading from your instrument cluster (up to 6 digits), tap **OK**.
+2. **SET LAST OIL**, type the odometer reading from your last oil change sticker, tap **OK**.
+
+**At each oil change:** MAINT > **OIL CHANGED** > **CONFIRM?** within 5 s.
+
+The header shows **OIL 300 KM** in amber when you're within 500 km, and **OIL DUE** in red once you're past it. The interval (5,000 km) and warning distance are `OIL_INTERVAL_KM` and `OIL_WARN_KM` in the settings block.
+
+It only counts km (and heat minutes) while the dash is on and connected, so it will slowly fall behind the real odometer. Every month or so, re-enter the real reading with **SET ODOMETER**. Your last oil change stays as it was.
+
+## Thermostat check
+
+A thermostat stuck open keeps the engine from warming up properly, which hurts heat output and fuel economy. It's a common 5VZ fault and easiest to notice in winter.
+
+Every trip, the dash watches whether coolant reaches **80 °C** within **15 minutes of driving** above 20 km/h (idling doesn't count). The MAINT page shows:
+- **drive to check**, then **warming 7/15 min**: still watching.
+- **OK (88 C)**: it warmed up. The number is the highest coolant temp this trip.
+- **CHECK (72 C)**: it didn't warm up in time. The header also shows **THERMOSTAT?** for the rest of the trip.
+
+One CHECK on a -30 °C day could be a fluke. Several in a row means it's worth having the thermostat looked at. The 80 °C figure (`THERMO_OK_C`) is the opening temperature commonly listed for this engine. Check it against your repair manual.
+
+## Trans fluid heat minutes
+
+Heat is what wears out transmission fluid. The dash counts the minutes the fluid spends at or above **100 °C** (`TRANS_HOT_C`) and keeps that total across trips. Towing and stop-and-go summer traffic add up fastest.
+
+- The MAINT page shows it as **145 / 600 min**.
+- Past the limit, the header shows **TRANS FLUID** and the number turns amber.
+- After a fluid change, tap **ATF CHANGED** then **CONFIRM?** to reset it. (ATF = automatic transmission fluid.)
+
+**The 600-minute limit is a placeholder, not a Toyota number.** Toyota doesn't publish one. Set `TRANS_HEAT_LIMIT_MIN` to what you and your mechanic think is right.
+
+## Fuel trim watch
+
+Fuel trim is how much the engine computer is correcting the fuel mix. Long-term trim is its learned correction:
+- **Positive** (e.g. +12%) means it's adding fuel because the engine is running **lean**. Common causes are a vacuum leak, a dirty air-flow sensor or weak fuel pressure.
+- **Negative** means it's removing fuel because the engine is running **rich**. Think leaking injectors or a bad O2 sensor.
+- **Both banks off the same way** points to something shared, like the air-flow sensor, fuel pressure or the intake. **Only one bank off** points to that side of the engine.
+
+Once the engine is warm (coolant at least 70 °C), the dash flags a bank if its long-term trim stays beyond **±10%** for 3 readings in a row. The FUEL page tile turns amber, the MAINT page shows something like **CHECK B1+12%**, and the header shows **FUEL TRIM** for the rest of the trip. Fuel trim never beeps. This usually catches a problem before the check-engine light does. ±10% (`FT_WARN_PCT`) is a common mechanic's rule of thumb, not a Toyota spec.
+
+## Pending codes
+
+A **pending code** is a fault the engine computer has seen once but hasn't confirmed yet, so the check-engine light isn't on. If it happens again, it usually becomes a stored code and the light comes on.
+
+- The dash checks for pending codes 20 seconds after connecting, then every 10 minutes. If it finds any, the header shows **PENDING CODE**.
+- **CODES > READ** shows **STORED** codes (amber) and **PENDING** codes (blue) separately.
+- **CLEAR** wipes both.
+
+## Freeze frame
+
+When the engine computer stores a check-engine code, it also saves a snapshot of what the engine was doing at that moment. After **CODES > READ**, if there's a stored code, the bottom of the page shows it, for example:
+
+`Freeze frame for P0171 (when it set):`
+`1726 rpm  88 C  96 km/h  load 45%  LTFT +18%`
+
+That tells you whether it happened cold or warm, at idle or on the highway, which is often the clue that points to the cause. Clearing codes clears the freeze frame too.
+
+## INFO page
+
+**Battery at key-on.** Turn the key to ON and wait about 25 seconds before starting (the startup animation adds a few seconds), so the dash can connect and read the battery at rest. It shows **OK** (12.4 V and up), **LOW** (12.2–12.4 V) or **WEAK** (below 12.2 V, also shown in the header). These are the usual resting voltages for a lead-acid battery. Right after a drive it reads high, so the first start of the day is the honest one. **Charging** shows the voltage after the engine has run 30 seconds. If the dash's voltage doesn't match a multimeter at the battery, set `BATT_V_OFFSET` to the difference.
+
+**Screen.** **SCREEN MODE** cycles **AUTO** (follows the light sensor), **DAY** (always bright) and **NIGHT** (always dim). Your choice is remembered. In AUTO, the board's light sensor isn't very precise, so the page shows its live reading (**LIGHT**, 0 = bright). Note the number in daylight and at dusk, then set `LDR_NIGHT_ABOVE` and `LDR_DAY_BELOW` between them. A red alarm always forces full brightness, and the board's green light turns off at night.
+
+**Speed correction.** If you run bigger or smaller tires than stock, the truck's speed reading is off, and so are the km count for the oil reminder and the thermostat check. Hold a steady speed, compare the SPEED tile with a phone GPS app, and set `SPEED_CORRECTION` to GPS ÷ dash (GPS 100, dash 95 → `1.053`).
+
+**Truck scan.** The first time the dash connects, it asks the truck which readings it supports. **TRUCK REPORTS** shows how many of the tile readings it has, and the line below lists any that are missing. Missing ones show N/A and stop being polled, so the rest update faster. It also says whether the truck reports airflow (MAF), which a future fuel economy feature would need. Tap **SCAN TRUCK** to run it again.
+
+## Startup animation
+At power-on the dash plays a ~3.3 s intro: a chrome emblem spins in and settles face-on, "4RUNNER" wipes in underneath in slanted chrome letters, and a shine sweeps across. Then it goes to the usual "Starting..." screen. It's drawn live from maths, with no stored pictures. The emblem is a hand-drawn approximation and the letters are original shapes, for this personal dash only.
+- To turn it off, set `BOOT_ANIMATION false` at the top of the sketch and upload again.
+- It never plays after a freeze restart, so the "Restarted after a freeze" message shows straight away.
+- Preview it on the Mac without the board: `tools/boot_preview.sh` writes `tools/preview_out/boot_animation.gif` from the sketch's own code.
+- The connection screens use the same chrome "4RUNNER" lettering as their title, with **DASH** underneath (`title_screen.png` in the same preview folder).
+- With the serial monitor open, the board prints `Boot animation: N frames in M ms (X fps)` at start-up.
+
+## The light on the back of the board
+INFO > **LED MODE** cycles **STATUS** (green while the ECU is answering), **RAINBOW** (slow colour cycle, dimmer at night) and **OFF**. Your choice is remembered. In every mode an alarm still takes over the light (amber, or flashing red), and it shows blue while looking for the adapter. On the bench, with the board on USB, sending the line `rainbow` at 115200 baud plays one colour cycle so you can see it without the truck.
+
+## Customizing the look
+Colours, card and button corners, the header line, the header name and the title style all live in one file, `theme.h`. You don't need to edit it by hand:
+
+1. In Finder, open the project's `tools` folder and double-click **Customize Look.command**. A Terminal window opens (leave it open) and your browser shows the customizer. The very first time it takes about 30 seconds to get ready.
+2. Pick a starting look (**Original** is today's dark look; **Classic** is the first black-and-grey one; also **High contrast**, **Amber retro**, **Night**) and change anything with the colour pickers, sliders and buttons. The big preview redraws as you go. Use the buttons under it to see every screen: MAIN, MAIN with alarms, FUEL, CODES, MAINT, the keypad, INFO, the connecting screen and the pick list.
+3. Watch the **Readability check**. Green is fine. Yellow is readable but below the usual guideline. Red means text or alarms would be hard to read in the truck (for example, warning amber too close to critical red), and **Save** stays off until it's fixed.
+4. Press **Save look**. It writes `theme.h`; the previous look is kept in `tools/look/backups/`. **Undo changes** goes back to what's saved, and the **Original** look is always one click away.
+5. Upload the sketch again (section 2) for the dash to show it. Close the Terminal window when you're done.
+
+Notes:
+- The preview runs the dash's own drawing code on the Mac, so layout and text match the board exactly. The real panel's colours shift a bit with viewing angle, so judge final colours on the dash.
+- MAIN, FUEL, the header and the tabs use the smooth font; CODES, MAINT, INFO and the connection screens still use the board's built-in blocky font. To change the smooth font or its sizes, run `tools/make_font.py` (it rebuilds `font_smooth.h`), then re-flash.
+- The customizer only works on your Mac (it refuses anything that isn't this Mac's browser), and it never touches the truck or the board.
+
+## Connecting to the adapter
+
+Your VP11 (Android version, PIN `1234`) calls itself **OBDII**. The dash looks for that name, and also accepts `OBD2` or `VEEPEAK` in any mix of capitals. It never connects to other devices such as an FM transmitter.
+
+**Auto-remember.** Once the adapter has connected and answered, the dash saves its address. From then on it connects straight to it in a few seconds at each power-on, instead of searching for about 20 seconds. If you change adapters, the saved address stops working, so the dash searches again and remembers the new one.
+
+**Picking a device yourself.** If the dash can't find the adapter by name, it lists everything it heard as big buttons:
+- Each button shows the device's name and address. Names that look like an OBD adapter (OBDII, OBD2, VEEPEAK) are blue.
+- **Tap one to connect.** If it answers as an OBD adapter, the dash remembers it for next time.
+- If you tap something that isn't an adapter (an FM transmitter, say), the connection fails or the adapter setup fails three times, then the dash goes back to searching. It's never remembered.
+- With no tap, the dash searches again after 15 seconds. The countdown is shown at the bottom.
+- An empty screen ("Adapter not found") is normal when the adapter isn't plugged in, because phones and Macs don't answer this kind of search.
+- Only the Android VP11 works with this dash (classic Bluetooth). The iPhone version uses a different kind of Bluetooth.
+
+## Is the dash itself working?
+
+- **Heartbeat dot** (top left, next to "4RUNNER"): blinks with every fresh reading. If it stops blinking, the readings on screen are stale.
+- **Status text** (top right): `ECU OK` (green), `WAITING FOR ECU` (key off), `ECU NOT RESPONDING` (red), `BT CONNECTING` (can't find the adapter).
+- **Board light:** green only while the truck is answering. It turns blue while the dash looks for the adapter, the same as at power-on.
+- **Freeze protection:** if the dash ever locks up for 90 seconds, it restarts itself and shows "Restarted after a freeze". Your odometer and oil settings are kept; the trip max resets.
+- **Tiles** show `--` when there's no reading from the last 10 seconds, so an old number never lingers (for example after key-off). **N/A** only means the truck itself says it doesn't have that reading.
+- **Junk replies are ignored.** Every reply must start with the code for the reading that was asked for. A garbled or late reply is dropped instead of shown, and a temperature beyond the normal range has to be confirmed by a second reply before it's believed. A real extreme reading still sets off the red alarm.
+- **Alarms don't flicker.** An alarm starts at its threshold and only clears 2 °C (0.2 V for volts) below it.
+
+## Checking the dash's logic (optional)
+
+`tests/run_tests.sh` (next to the `FourRunnerDash` folder) checks the code reader (including refusals and junk replies, which must never read as "no codes"), the clear confirmation, the reply decoder for every reading, the truck-scan decoding, the freeze frame reader, the trans trend math and the one-press-one-tap touch rule on your Mac. You don't need the board or the truck for it.
+
+## Clearing codes
+
+CODES > **CLEAR**, lift your finger, then tap **CONFIRM** within 5 s. CONFIRM has to be a separate tap at least half a second later: holding your finger on the button does nothing more. The same applies to **OIL CHANGED** and **ATF CHANGED**. Do it with the engine off and key ON.
+- **Codes cleared** only shows if the truck confirms it. **Truck refused** means the codes are still there (some engine computers refuse while the engine runs). **No confirmation** means no clear answer came back: tap READ to check.
+- If the truck refuses a code read or the reply is garbled, the dash says **no answer** and shows the list as "not read". It only says "no stored or pending codes" when the truck actually says so. Clearing also resets the readiness monitors, which re-set after a few days of normal driving. Write the codes down first.
+
+## Safety notes
+- The code is read-only except for "clear codes".
+- Don't operate the touchscreen while driving. The pages are designed for glancing.
+- Unplug the VP11 if the truck will sit for more than a few days, so it doesn't drain the battery.
+
+## Ideas for v2
+- Wi-Fi phone dashboard (password-protected)
+- SD card logging of trips (the CYD's SD slot shares pins with the touch controller, so this needs some pin juggling)

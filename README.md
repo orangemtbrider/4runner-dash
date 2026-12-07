@@ -1,0 +1,69 @@
+# 4Runner Dash
+
+A plug-in touchscreen dash for older K-line Toyota trucks, built from about $60 CAD of off-the-shelf parts. It shows the **transmission fluid temperature** the factory gauges never show, plus engine data, trouble codes and maintenance tracking. It turns on with the key and runs on its own, with no phone and no internet.
+
+Built and tested on a **1999 4Runner** (3rd gen, 5VZ-FE V6, automatic). Not affiliated with or endorsed by Toyota.
+
+![Main screen](docs/images/render_01_main.png)
+
+## What it shows
+
+| | |
+|---|---|
+| ![Main screen with alarms](docs/images/render_02_main_alarms.png) | ![Fuel trims](docs/images/render_03_fuel.png) |
+| **MAIN:** trans and coolant temp with trip max, RPM, speed, battery volts, intake temp. Cards turn amber or red when something runs hot. | **FUEL:** short and long term fuel trims for both banks, throttle and load. |
+| ![Codes](docs/images/render_04_codes.png) | ![Maintenance](docs/images/render_05_maint.png) |
+| **CODES:** read and clear check-engine codes, pending codes (not confirmed yet) and the freeze frame from when a code set. Clearing needs a two-tap confirm. | **MAINT:** oil change reminder, minutes the trans has spent over 100 °C, thermostat check and fuel trim watch. |
+
+Also: auto night dimming from the board's light sensor, a trans temp trend arrow, and a battery check. *Screens above are simulator renders with sample data.*
+
+### In the truck
+
+| | | |
+|---|---|---|
+| ![In the truck, main screen](docs/images/truck_5005.jpg) | ![In the truck, fuel trims](docs/images/truck_5009.jpg) | ![In the truck at night, maintenance page](docs/images/truck_5011.jpg) |
+
+*Photos of an earlier version of the screen design running in a 1999 4Runner.*
+
+## Parts
+
+- **ESP32 "Cheap Yellow Display"**, model **ESP32-2432S028R** (2.8" touchscreen, about $15–20 USD)
+- **Veepeak OBDCheck VP11**, the **Android version** (classic Bluetooth, about $16 USD). The iPhone/BLE version **won't pair** with the ESP32.
+- A USB power cable from a 12 V USB adapter, and some way to mount the screen.
+
+## Will it work on my truck?
+
+It talks standard OBD-II over K-line (ISO 9141-2), so the engine data and codes should work on other trucks of this era that use K-line. Only the 1999 4Runner has actually been tested.
+
+**Trans temp is the catch.** It uses a Toyota-specific reading (mode 01, PID B4, the same one the ScanGauge "TFT" X-Gauge uses). From owner reports:
+- It generally works on **1999+ automatics**.
+- **1996–1998 trucks and manuals don't report it.** The dash shows N/A.
+- Some 1999+ Tacomas don't report it either, depending on engine and transmission.
+
+If you try it on another truck, please open an issue saying what it showed (year, model, engine, transmission).
+
+## Setup
+
+The full guide is in **[FourRunnerDash/README.md](FourRunnerDash/README.md)**: installing the Arduino software, uploading, pairing the adapter, checking the trans temp reading and every feature in detail.
+
+Short version: Arduino IDE 2 + esp32 core 3.3.x, the libraries ELMduino, GFX Library for Arduino and XPT2046_Touchscreen, board "ESP32 Dev Module" with the "Huge APP" partition scheme, then upload `FourRunnerDash/FourRunnerDash.ino`.
+
+Want a different look? `theme.h` holds the colours and styles, and on a Mac `tools/Customize Look.command` opens a live preview editor.
+
+## Safety
+
+- **Read-only.** It only reads data. The only thing it ever sends that changes anything is the standard "clear codes" command, and only after you confirm twice.
+- Mount it so it doesn't block your view, airbags or controls, and don't fiddle with it while driving.
+- The adapter draws a little power with the truck off. Unplug it if the truck will sit for more than a few days.
+- Use at your own risk. See the [license](LICENSE).
+
+## Developer notes
+
+- `tests/run_tests.sh` runs host-side regression tests of the code parsers and dash logic on a Mac or Linux machine.
+- `tools/sim/` builds a desktop simulator that runs the dash's real drawing code (used to make the renders above).
+
+## Credits
+
+Uses [ELMduino](https://github.com/PowerBroker2/ELMduino), [GFX Library for Arduino](https://github.com/moononournation/Arduino_GFX) and [XPT2046_Touchscreen](https://github.com/PaulStoffregen/XPT2046_Touchscreen). The trans temp code comes from the ScanGauge X-Gauge community. The smooth font is built from [Barlow Condensed](https://github.com/jpt/barlow) (SIL Open Font License 1.1, see `licenses/`).
+
+Code is MIT licensed. "Toyota" and "4Runner" are trademarks of Toyota Motor Corporation, used here only to say which vehicles this works with.

@@ -1,0 +1,2835 @@
+/*
+  FourRunnerDash — ESP32 "Cheap Yellow Display" + Veepeak VP11 dash
+  for a 1999 Toyota 4Runner (5VZ-FE, ISO 9141-2 / K-line OBD-II)
+
+  Hardware
+    - ESP32-2432S028R ("Cheap Yellow Display", ILI9341 + XPT2046 touch)
+    - Veepeak OBDCheck VP11 (ELM327-compatible, Bluetooth Classic)
+
+  Libraries (install via Arduino IDE > Library Manager)
+    - ELMduino                     by PowerBroker2
+    - GFX Library for Arduino      by Moon On Our Nation
+    - XPT2046_Touchscreen          by Paul Stoffregen
+
+  Board settings (Tools menu)
+    - Board:            ESP32 Dev Module
+    - Partition Scheme: Huge APP (3MB No OTA/1MB SPIFFS)   <-- required, Bluetooth is big
+
+  Pages (tap the bottom bar to switch)
+    MAIN  : Trans temp, coolant, RPM, speed, battery volts, intake air temp
+    FUEL  : Short/long fuel trims for both banks, throttle %, engine load %
+    CODES : Stored + pending codes, freeze frame, clear codes (two-tap confirm)
+    MAINT : Km estimate, oil reminder, trans heat, thermostat, fuel trim
+    INFO  : Battery at key-on, charging volts, screen dimming, truck scan
+
+  Read-only by design: the only thing this sends that changes anything in
+  the truck is "clear codes", and that needs two taps.
+*/
+
+#include <esp_arduino_version.h>
+#include <BluetoothSerial.h>
+#include <ELMduino.h>
+#include <Arduino_GFX_Library.h>
+#include <SPI.h>
+#include <XPT2046_Touchscreen.h>
+#include <Preferences.h>
+#include <esp_task_wdt.h>
+
+// =====================================================================
+//  USER SETTINGS — change these to suit
+// =====================================================================
+
+// Bluetooth name of the OBD adapter. Alex's VP11 (Android version) shows up as
+// "OBDII" (seen by the dash's own scan, 2026-12-06). If the exact name doesn't
+// connect, the dash also accepts any nearby device whose name matches one of
+// OBD_NAMES ignoring capitals, connects by its address, and remembers it.
+#define OBD_BT_NAME        "OBDII"
+const char *OBD_NAMES[] = { "OBDII", "OBD2", "VEEPEAK" };
+#define OBD_BT_PIN         "1234"      // VP11 PIN for the Android version (Veepeak)
+
+// Optional: connect by MAC address instead of name (more reliable).
+// Set USE_OBD_MAC to true and fill in the address shown on your phone.
+#define USE_OBD_MAC        false
+uint8_t OBD_MAC[6] = {0x00, 0x1D, 0xA5, 0x00, 0x00, 0x00};
+
+// Units
+#define USE_FAHRENHEIT     false       // false = °C, true = °F
+
+// Alarm thresholds (always in °C / volts)
+#define TRANS_WARN_C       105         // ~220 °F  — fluid starting to cook
+#define TRANS_CRIT_C       120         // ~250 °F  — back off now
+#define COOLANT_WARN_C     105
+#define COOLANT_CRIT_C     110
+#define VOLTS_LOW          12.0        // below this with engine running = charging problem
+
+// Display quirks — some CYD batches need one of these flipped
+// Board version. Alex's board has two USB ports (micro-USB + USB-C): the "CYD2USB"
+// version, whose screen shows inverted colours unless told otherwise, and looks
+// better with a gamma tweak (both per the witnessmenow CYD notes). Set false for
+// the original board with only a micro-USB port.
+#define BOARD_TWO_USB      true
+#define DISPLAY_INVERT     BOARD_TWO_USB   // flip this if colours look like a photo negative
+#define DISPLAY_ROTATION   1           // 1 = landscape, USB port on the right; 3 = flipped
+
+// Startup animation: chrome emblem + "4RUNNER" (~3.3 s) at power-on.
+// Set false to go straight to the "Starting..." screen. Never runs after a freeze restart.
+#define BOOT_ANIMATION     true
+
+// Touch calibration (raw XPT2046 readings at screen edges)
+#define TOUCH_X_MIN        200
+#define TOUCH_X_MAX        3700
+#define TOUCH_Y_MIN        240
+#define TOUCH_Y_MAX        3800
+
+// Oil change reminder (the '99 can't report its odometer, so the dash counts km itself)
+#define OIL_INTERVAL_KM    5000        // km between oil changes
+#define OIL_WARN_KM        500         // header goes amber this many km before due
+
+// Thermostat check (each trip): coolant should reach THERMO_OK_C within
+// THERMO_DRIVE_MIN minutes of driving above 20 km/h. Check THERMO_OK_C against
+// your repair manual's thermostat opening temperature (commonly listed 80-84 C).
+#define THERMO_OK_C        80
+#define THERMO_DRIVE_MIN   15
+
+// Trans fluid heat: minutes at or above TRANS_HOT_C since the last fluid change.
+// TRANS_HEAT_LIMIT_MIN is a starting point, NOT a Toyota figure: set your own.
+#define TRANS_HOT_C        100
+#define TRANS_HEAT_LIMIT_MIN 600
+
+// Fuel trim watch: long-term trim beyond +/- FT_WARN_PCT on 3 readings in a row,
+// judged only once coolant is at least FT_WARM_C. 10% is a common rule of thumb
+// for "worth investigating", not a Toyota spec.
+#define FT_WARN_PCT        10
+#define FT_WARM_C          70
+
+// Pending codes (mode 07, read-only): checked this long after connecting, then every
+#define PENDING_FIRST_S    20
+#define PENDING_EVERY_MIN  10
+
+// Screen dimming. The CYD's light sensor reads 0 in bright light and higher
+// numbers in the dark, and it isn't very precise. The INFO page shows the live
+// reading: note it at dusk and set these two. INFO > SCREEN also forces DAY/NIGHT.
+#define BRIGHT_DAY         255         // backlight, 0-255
+#define BRIGHT_NIGHT       40
+#define LDR_NIGHT_ABOVE    600         // switch to night brightness above this reading
+#define LDR_DAY_BELOW      300         // back to day brightness below this
+
+// Light on the back of the board. INFO > LED MODE cycles STATUS (green = ECU
+// answering), RAINBOW and OFF; the choice is remembered. In every mode an alarm
+// still takes over the light (amber, or flashing red) and it's blue while
+// searching for the adapter.
+#define RAINBOW_CYCLE_MS   6000        // one trip round the colour wheel
+#define RAINBOW_DAY        255         // rainbow brightness, 0-255
+#define RAINBOW_NIGHT      40          // dimmer at night so it doesn't glare
+
+// Speed correction for non-stock tire sizes. Drive at a steady speed, compare the
+// SPEED tile with a phone GPS app, and set this to GPS / dash
+// (e.g. GPS 100, dash 95 -> 1.053). Applies to speed, km counted and the thermostat check.
+#define SPEED_CORRECTION   1.000
+
+// Trans trend: arrow on the TRANS tile when it's rising/falling at least this fast,
+// and "105C in ~6 min" when the next threshold is this close at the current rate
+#define TREND_MIN_RATE     0.5         // C per minute
+#define TREND_SHOW_MIN     10
+
+// Battery check at key-on (engine off). Typical lead-acid resting voltages are about
+// 12.6 V full, 12.4 V ~75%, 12.2 V ~50%. Right after a drive it reads high.
+#define BATT_OK_V          12.4
+#define BATT_WEAK_V        12.2
+#define BATT_V_OFFSET      0.0         // added to the adapter's reading; set from a multimeter check
+
+// Freeze protection: restart the dash if the program stops running this long
+#define WATCHDOG_S         90          // adapter init can block ~60 s worst case
+
+#define BUZZER_ENABLED     true        // speaker/buzzer on the CYD "SPEAK" connector (GPIO 26)
+
+// =====================================================================
+//  CYD pin map (ESP32-2432S028R) — don't change unless your board differs
+// =====================================================================
+#define TFT_DC   2
+#define TFT_CS   15
+#define TFT_SCK  14
+#define TFT_MOSI 13
+#define TFT_MISO 12
+#define TFT_BL   21
+
+#define TOUCH_CLK  25
+#define TOUCH_MISO 39
+#define TOUCH_MOSI 32
+#define TOUCH_CS   33
+#define TOUCH_IRQ  36
+
+#define LED_R 4        // on-board RGB LED, active LOW
+#define LED_G 16
+#define LED_B 17
+#define BUZZER_PIN 26
+#define LDR_PIN    34   // light sensor
+
+// =====================================================================
+//  Look: colours, sizes, tile style and titles live in theme.h
+//  (change them with tools/Customize Look.command, then re-flash)
+// =====================================================================
+#include "theme.h"
+#include "font_smooth.h"   // smooth number/label font (tools/make_font.py)
+
+// =====================================================================
+//  Globals
+// =====================================================================
+BluetoothSerial SerialBT;
+ELM327 elm;
+
+Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, TFT_CS, TFT_SCK, TFT_MOSI, TFT_MISO, HSPI);
+Arduino_GFX *gfx = new Arduino_ILI9341(bus, GFX_NOT_DEFINED, DISPLAY_ROTATION, DISPLAY_INVERT);
+
+SPIClass touchSPI(VSPI);
+XPT2046_Touchscreen ts(TOUCH_CS, TOUCH_IRQ);
+
+const int SCREEN_W = 320;
+const int SCREEN_H = 240;
+const int HEADER_H = 22;
+const int NAV_H    = 30;
+const int BTN_TOUCH_PAD = 10;   // page buttons also take taps this far above their top edge
+
+// ---------------------------------------------------------------------
+//  Readings
+// ---------------------------------------------------------------------
+enum PidId {
+  P_TRANS, P_COOLANT, P_RPM, P_SPEED, P_VOLTS, P_IAT,
+  P_STFT1, P_LTFT1, P_STFT2, P_LTFT2, P_TPS, P_LOAD,
+  P_COUNT
+};
+
+struct Reading {
+  float    value;
+  bool     valid;        // a fresh, checked value (expires after STALE_MS)
+  bool     unsupported;  // the truck keeps saying NO DATA for it: shown as N/A
+  uint8_t  noData;       // NO DATA replies in a row
+  uint8_t  oddCount;     // out-of-range replies in a row (2 in a row are believed)
+  uint32_t lastTryMs;
+  uint32_t lastGoodMs;
+  int8_t   alarmLatch;   // alarm level with hysteresis
+  String   shownText;    // what's currently drawn, to avoid flicker
+  int      shownLevel;   // alarm level currently drawn
+};
+Reading rd[P_COUNT];
+
+// How each reading is asked for and checked. A reply only counts if it carries
+// the expected header ("41 0C" for RPM) followed by the right number of bytes;
+// anything else (junk, "?", a late reply to an earlier question) is ignored.
+// A value outside lo..hi is believed only when two replies in a row agree.
+// The trailing "1" in each command tells the adapter to expect one reply,
+// which is faster on the K-line (same as ELMduino sent before).
+enum ReplyFmt { F_TEMP, F_TRANS, F_RPM, F_RAW, F_TRIM, F_PCT, F_VOLTS };
+struct PidSpec { const char *cmd; const char *hdr; uint8_t nBytes; ReplyFmt fmt; float lo, hi; };
+const PidSpec SPEC[P_COUNT] = {
+  { "01B41", "41B4", 1, F_TRANS, -39, 150 },  // TRANS (Toyota): A - 40; raw 0 = no data
+  { "01051", "4105", 1, F_TEMP,  -40, 130 },  // COOLANT: A - 40
+  { "010C1", "410C", 2, F_RPM,     0, 7000 }, // RPM: (256A + B) / 4
+  { "010D1", "410D", 1, F_RAW,     0, 200 },  // SPEED: A km/h
+  { "ATRV",  "",     0, F_VOLTS,   6, 18 },   // VOLTS: adapter's own reading, e.g. "12.6V"
+  { "010F1", "410F", 1, F_TEMP,  -40, 80 },   // INTAKE: A - 40
+  { "01061", "4106", 1, F_TRIM, -100, 100 },  // STFT B1: (A - 128) * 100 / 128
+  { "01071", "4107", 1, F_TRIM, -100, 100 },  // LTFT B1
+  { "01081", "4108", 1, F_TRIM, -100, 100 },  // STFT B2
+  { "01091", "4109", 1, F_TRIM, -100, 100 },  // LTFT B2
+  { "01111", "4111", 1, F_PCT,     0, 100 },  // THROTTLE: A * 100 / 255
+  { "01041", "4104", 1, F_PCT,     0, 100 },  // LOAD: A * 100 / 255
+};
+const uint32_t STALE_MS = 10000;      // a value older than this shows "--"
+const uint8_t  NO_DATA_LIMIT = 8;     // NO DATA replies in a row before N/A
+
+const char *LABELS[P_COUNT] = {
+  "TRANS", "COOLANT", "RPM", "SPEED", "VOLTS", "INTAKE",
+  "STFT B1", "LTFT B1", "STFT B2", "LTFT B2", "THROTTLE", "LOAD"
+};
+
+// Standard mode 01 PID for each reading, for the "what does my truck support" scan.
+// 0 = not covered by the scan: volts come from the adapter, and trans temp is
+// Toyota's B4, which is always tried.
+const uint8_t PID_CODE[P_COUNT] = { 0, 0x05, 0x0C, 0x0D, 0, 0x0F, 0x06, 0x07, 0x08, 0x09, 0x11, 0x04 };
+
+// Pages
+enum Page { PAGE_MAIN, PAGE_FUEL, PAGE_CODES, PAGE_MAINT, PAGE_INFO, PAGE_COUNT };
+const char *PAGE_NAMES[PAGE_COUNT] = { "MAIN", "FUEL", "CODES", "MAINT", "INFO" };
+Page page = PAGE_MAIN;
+
+
+// Polling order per page. Trans + coolant are always in the rotation so
+// alarms keep working on every page. RPM appears twice on MAIN so it feels livelier.
+// Speed is in every list so the km count for the oil reminder keeps running.
+const PidId POLL_MAIN[]  = { P_RPM, P_TRANS, P_SPEED, P_RPM, P_COOLANT, P_VOLTS, P_RPM, P_IAT };
+const PidId POLL_FUEL[]  = { P_STFT1, P_STFT2, P_TRANS, P_LTFT1, P_SPEED, P_LTFT2, P_COOLANT, P_TPS, P_LOAD };
+const PidId POLL_CODES[] = { P_TRANS, P_SPEED, P_COOLANT, P_RPM, P_SPEED, P_VOLTS };   // also MAINT
+
+uint8_t pollIndex = 0;
+PidId   curPid    = P_RPM;
+bool    queryInFlight = false;
+bool    elmStarted = false;      // ELM327::begin() done once; reconnects only re-initialise
+
+// Connection state
+enum ConnState { CS_BT_CONNECTING, CS_ELM_INIT, CS_RUNNING };
+ConnState conn = CS_BT_CONNECTING;
+bool     ecuSeen = false;          // at least one successful ECU reply since connect
+uint8_t  consecutiveFails = 0;
+uint32_t lastEcuOkMs = 0;          // last good ECU reading
+uint32_t lastConnAttempt = 0;
+
+// Codes page
+#define MAX_CODES 16
+String   dtcCodes[MAX_CODES];
+int      dtcCount = -1;            // stored codes (mode 03), -1 = not read yet
+String   pendCodes[MAX_CODES];
+int      pendCount = -1;           // pending codes (mode 07), -1 = not read yet
+uint32_t nextPendingCheckMs = 0;
+String   codesMsg = "Tap READ with the key ON.";
+bool     clearArmed = false;
+uint32_t clearArmedAt = 0;
+enum PendingAction { PA_NONE, PA_READ, PA_CLEAR, PA_AUTO_PENDING, PA_SCAN };
+PendingAction pending = PA_NONE;
+
+// Alarms
+int      worstLevel = 0;           // 0 ok, 1 warn, 2 crit
+uint32_t lastBeep = 0;
+
+// Touch: a tap counts once per press. A press ends after 60 ms with no touch.
+uint32_t lastTouchSeenMs = 0;
+bool     fingerDown = false;
+const uint32_t CONFIRM_GAP_MS = 500;  // CONFIRM must be a separate press this long after arming
+
+// Trip max trans temp. Trip = since the dash powered on (not reset by BT reconnects).
+const float NO_TEMP = -999;
+float    tripMaxTrans = NO_TEMP;
+float    prevTrans    = NO_TEMP;   // last good trans reading, for the spike guard
+
+// Heartbeat: header dot flips on every fresh ECU reading, so a frozen screen is obvious
+bool     heartbeatOn = false;
+bool     shownHeartbeat = true;
+bool     recoveredFromFreeze = false;
+
+// Odometer estimate + oil reminder (saved in flash, survives power-off)
+Preferences prefs;
+const uint32_t UNSET = 0xFFFFFFFF;
+double   odoM      = 0;          // estimated odometer, metres
+bool     odoKnown  = false;
+uint32_t savedOdoM = 0;
+uint32_t oilAtM    = UNSET;      // odometer at the last oil change, metres
+uint32_t lastSpeedMs  = 0;
+float    lastSpeedKph = 0;
+String   shownBadge = "";
+
+// MAINT page
+enum KeypadTarget { KP_NONE, KP_ODO, KP_OIL };
+KeypadTarget keypad = KP_NONE;
+String   kpEntry = "";
+int      armed = -1;             // MAINT button waiting for its CONFIRM tap, -1 = none
+uint32_t armedAt = 0;
+
+// Trans heat minutes (saved) and thermostat check (this trip only)
+uint32_t heatSec = 0, savedHeatSec = 0, heatMsPending = 0;
+uint32_t lastTransMs = 0;
+float    lastTransC = 0;
+float    prevCoolant = NO_TEMP, tripMaxCoolant = NO_TEMP;
+uint32_t driveMs = 0;           // this trip's time above 20 km/h
+enum ThermoVerdict { TH_PENDING, TH_OK, TH_CHECK };
+ThermoVerdict thermo = TH_PENDING;
+
+// Fuel trim watch (this trip only). Index 0 = bank 1, 1 = bank 2.
+int      ftOut[2]  = { 0, 0 };          // consecutive readings out of range
+bool     ftFlag[2] = { false, false };  // latched for the trip once flagged
+bool     ftSeen[2] = { false, false };  // a warm reading arrived this trip
+float    ftFlagVal[2] = { 0, 0 };
+uint32_t lastSlowPollMs = 0;
+uint8_t  slowIdx = 0;
+
+// Screen brightness
+enum DimMode { DIM_AUTO, DIM_DAY, DIM_NIGHT };
+DimMode  dimMode = DIM_AUTO;
+enum LedMode { LED_STATUS, LED_RAINBOW, LED_OFF };
+LedMode  ledMode = LED_STATUS;
+const char *LED_MODE_NAMES[3] = { "STATUS", "RAINBOW", "OFF" };
+bool     ldrNight = false;           // what the light sensor says (with hysteresis)
+float    ldrAvg = 0;
+uint32_t lastLdrMs = 0, lastFadeMs = 0;
+int      curBright = BRIGHT_DAY;
+
+// Trans trend: recent readings for a straight-line fit (results cached per reading)
+const int TR_N = 48;
+uint32_t trT[TR_N];
+float    trV[TR_N];
+int      trCount = 0, trHead = 0;
+int      trendDir = 0;               // -1 falling, 0 steady/unknown, 1 rising
+float    minsToHot = -1, hotTarget = 0;
+
+// Freeze frame (mode 02): what the engine was doing when the stored code set
+struct FreezeFrame { bool valid; String dtc; int rpm, coolant, speed, load; float ltft; };
+FreezeFrame ff = { false, "", -1, -999, -1, -1, -999 };
+
+// Battery check
+float    keyOnV = NO_TEMP;           // resting voltage, captured once per power-on
+float    lastRestV = NO_TEMP;        // previous engine-off reading (two-in-a-row guard)
+float    chargeV = NO_TEMP;          // latest reading after 30 s of engine running
+uint32_t engineRunSince = 0;
+
+// Supported-PID scan (saved)
+uint32_t pidMask[3] = { 0, 0, 0 };   // PIDs 01-20, 21-40, 41-60; MSB = lowest PID
+bool     scanned = false;
+bool     scanTried = false;
+String   infoMsg = "";
+String   shownInfoSig = "";
+uint32_t lastInfoDraw = 0;
+String   maintMsg = "";
+String   shownMaintSig = "";
+String   shownStatus = "";
+
+// =====================================================================
+//  Helpers
+// =====================================================================
+float cToDisplay(float c) { return USE_FAHRENHEIT ? c * 9.0f / 5.0f + 32.0f : c; }
+const char *tempUnit()    { return USE_FAHRENHEIT ? "F" : "C"; }
+
+const char *unitFor(PidId id) {
+  switch (id) {
+    case P_TRANS: case P_COOLANT: case P_IAT: return tempUnit();
+    case P_RPM:   return "rpm";
+    case P_SPEED: return "km/h";
+    case P_VOLTS: return "V";
+    default:      return "%";
+  }
+}
+
+// Alarm level for a value. `ease` loosens every threshold toward "keep alarming"
+// (0 = the normal thresholds, 1 = the exit thresholds used for hysteresis).
+int levelFor(PidId id, float v, int ease) {
+  float t = ease * 2.0f;                 // temperatures: 2 C
+  switch (id) {
+    case P_TRANS:
+      if (v >= TRANS_CRIT_C - t) return 2;
+      if (v >= TRANS_WARN_C - t) return 1;
+      return 0;
+    case P_COOLANT:
+      if (v >= COOLANT_CRIT_C - t) return 2;
+      if (v >= COOLANT_WARN_C - t) return 1;
+      return 0;
+    case P_VOLTS:
+      // only meaningful with the engine running (alternator charging)
+      if (rd[P_RPM].valid && rd[P_RPM].value > 500 && v < VOLTS_LOW + ease * 0.2f) return 1;
+      return 0;
+    case P_LTFT1: case P_LTFT2:
+      // amber tile only; fuel trims never beep or flash the LED
+      if (engineWarm() && fabsf(v) >= FT_WARN_PCT - ease * 1.0f) return 1;
+      return 0;
+    default:
+      return 0;
+  }
+}
+
+// 0 = normal, 1 = warning, 2 = critical. Hysteresis: an alarm starts at the
+// threshold but only ends 2 C (0.2 V, 1 %) back from it, so a reading hovering
+// right at 105 C doesn't flicker and chirp on every crossing.
+int alarmLevel(PidId id) {
+  Reading &r = rd[id];
+  if (!r.valid) { r.alarmLatch = 0; return 0; }
+  int up = levelFor(id, r.value, 0), hold = levelFor(id, r.value, 1);
+  int lvl = r.alarmLatch;
+  if (up > lvl) lvl = up;
+  else if (hold < lvl) lvl = hold;
+  r.alarmLatch = lvl;
+  return lvl;
+}
+
+String formatValue(PidId id) {
+  if (rd[id].unsupported || !onTruck(id)) return "N/A";
+  if (!rd[id].valid)      return "--";
+  float v = rd[id].value;
+  char buf[16];
+  switch (id) {
+    case P_TRANS: case P_COOLANT: case P_IAT:
+      snprintf(buf, sizeof(buf), "%d", (int)roundf(cToDisplay(v))); break;
+    case P_VOLTS:
+      snprintf(buf, sizeof(buf), "%.1f", v); break;
+    case P_STFT1: case P_LTFT1: case P_STFT2: case P_LTFT2:   // -100 shown whole so it fits the card
+      snprintf(buf, sizeof(buf), fabsf(v) >= 99.95f ? "%+.0f" : "%+.1f", v); break;
+    default:
+      snprintf(buf, sizeof(buf), "%d", (int)roundf(v)); break;
+  }
+  return String(buf);
+}
+
+// The LED pins run on PWM so the light can show any colour. It's wired
+// active LOW: 0 V is fully on, so the duty is inverted.
+void ledRGB(uint8_t r, uint8_t g, uint8_t b) {
+  ledcWrite(LED_R, 255 - r);
+  ledcWrite(LED_G, 255 - g);
+  ledcWrite(LED_B, 255 - b);
+}
+
+void setLed(bool r, bool g, bool b) { ledRGB(r ? 255 : 0, g ? 255 : 0, b ? 255 : 0); }
+
+// Colour wheel: red -> yellow -> green -> cyan -> blue -> magenta -> red over
+// cycleMs, at brightness `level` (0-255). Pure, so the Mac tests check it.
+void rainbowRGB(uint32_t ms, uint32_t cycleMs, uint8_t level, uint8_t &r, uint8_t &g, uint8_t &b) {
+  uint32_t pos = (uint32_t)(((uint64_t)(ms % cycleMs) * 1536) / cycleMs);   // 6 segments x 256
+  uint8_t seg = pos / 256, f = pos % 256;
+  uint8_t up = f, down = 255 - f;
+  uint8_t R, G, B;
+  switch (seg) {
+    case 0:  R = 255;  G = up;   B = 0;    break;
+    case 1:  R = down; G = 255;  B = 0;    break;
+    case 2:  R = 0;    G = 255;  B = up;   break;
+    case 3:  R = 0;    G = down; B = 255;  break;
+    case 4:  R = up;   G = 0;    B = 255;  break;
+    default: R = 255;  G = 0;    B = down; break;
+  }
+  r = (uint16_t)R * level / 255;
+  g = (uint16_t)G * level / 255;
+  b = (uint16_t)B * level / 255;
+}
+
+void beep(int freq, int ms) {
+  if (BUZZER_ENABLED) tone(BUZZER_PIN, freq, ms);
+}
+
+// Approximate width of default 6x8 font text at a given size
+int textW(const String &s, int size) { return s.length() * 6 * size; }
+
+void drawCentered(const String &s, int cx, int y, int size, uint16_t fg, uint16_t bg) {
+  gfx->setTextSize(size);
+  gfx->setTextColor(fg, bg);
+  gfx->setCursor(cx - textW(s, size) / 2, y);
+  gfx->print(s);
+}
+
+// =====================================================================
+//  Smooth text (anti-aliased Barlow Condensed, made by tools/make_font.py)
+// =====================================================================
+// Text is drawn into a small off-screen canvas, then sent to the screen in
+// one go, so a changing number never flickers. Each glyph pixel holds 16
+// levels of coverage, blended between the text colour and what's under it.
+const int CV_MAX = 130 * 58;
+uint16_t cvBuf[CV_MAX];
+int cvX = 0, cvY = 0, cvW = 0, cvH = 0;
+
+bool cvBegin(int x, int y, int w, int h, uint16_t bg) {
+  if (w <= 0 || h <= 0 || w * h > CV_MAX) return false;
+  cvX = x; cvY = y; cvW = w; cvH = h;
+  for (int i = 0; i < w * h; i++) cvBuf[i] = bg;
+  return true;
+}
+
+void cvPush() { gfx->draw16bitRGBBitmap(cvX, cvY, cvBuf, cvW, cvH); }
+
+void cvFill(int x, int y, int w, int h, uint16_t c) {
+  for (int j = max(y, cvY); j < min(y + h, cvY + cvH); j++)
+    for (int i = max(x, cvX); i < min(x + w, cvX + cvW); i++) cvBuf[(j - cvY) * cvW + (i - cvX)] = c;
+}
+
+// Mix two RGB565 colours: a = 0 gives bg, 15 gives fg
+uint16_t blend565(uint16_t bg, uint16_t fg, int a) {
+  if (a <= 0) return bg;
+  if (a >= 15) return fg;
+  int r = (bg >> 11) + (((fg >> 11) - (bg >> 11)) * a) / 15;
+  int g = ((bg >> 5) & 63) + ((((fg >> 5) & 63) - ((bg >> 5) & 63)) * a) / 15;
+  int b = (bg & 31) + (((fg & 31) - (bg & 31)) * a) / 15;
+  return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+// The glyph for a character (lower case drawn as capitals), or nullptr
+const SGlyph *glyphFor(const SFont &f, char c) {
+  if (c >= 'a' && c <= 'z') c -= 32;
+  if (c == 0) return nullptr;
+  const char *p = strchr(f.chars, c);
+  return p ? &f.g[p - f.chars] : nullptr;
+}
+
+// Width in pixels; `track` adds space between letters
+int smoothWidth(const SFont &f, const char *s, int track) {
+  int w = 0, n = 0;
+  for (; *s; s++, n++) {
+    const SGlyph *g = glyphFor(f, *s);
+    w += (g ? g->adv : f.ascent / 3) + track;
+  }
+  return n ? w - track : 0;
+}
+
+// Draw into the canvas; x is the pen start, base the baseline. Returns the end x.
+int cvText(const SFont &f, const char *s, int x, int base, uint16_t fg, int track) {
+  for (; *s; s++) {
+    const SGlyph *g = glyphFor(f, *s);
+    if (!g) { x += f.ascent / 3 + track; continue; }
+    int gx = x + g->dx - cvX, gy = base + g->dy - cvY, rowBytes = (g->w + 1) / 2;
+    const uint8_t *p = f.bits + g->off;
+    for (int j = 0; j < g->h; j++) {
+      int yy = gy + j;
+      if (yy < 0 || yy >= cvH) continue;
+      for (int i = 0; i < g->w; i++) {
+        int xx = gx + i;
+        if (xx < 0 || xx >= cvW) continue;
+        uint8_t b = p[j * rowBytes + i / 2];
+        int a = (i & 1) ? (b & 15) : (b >> 4);
+        if (a) { uint16_t &d = cvBuf[yy * cvW + xx]; d = blend565(d, fg, a); }
+      }
+    }
+    x += g->adv + track;
+  }
+  return x;
+}
+
+// One line of smooth text on a plain background. align: 0 left, 1 centre, 2 right.
+void smoothText(const SFont &f, const String &s, int x, int base, uint16_t fg, uint16_t bg, int track, int align) {
+  int w = smoothWidth(f, s.c_str(), track);
+  if (w <= 0) return;
+  if (align == 1) x -= w / 2;
+  else if (align == 2) x -= w;
+  if (!cvBegin(x - 1, base - f.ascent - 1, w + 3, f.ascent + 5, bg)) return;
+  cvText(f, s.c_str(), x, base, fg, track);
+  cvPush();
+}
+
+// =====================================================================
+//  Drawing
+// =====================================================================
+const int HEADER_BASE = 17;      // header text baseline
+int hbX = 250;                   // heartbeat dot x: just left of the status text
+int badgeX = 84;                 // header badge starts here
+
+void drawHeader(const String &status, uint16_t statusColor) {
+  gfx->fillRect(0, 0, SCREEN_W, HEADER_H, C_BG);
+  smoothText(FONT_SMALL, HEADER_TITLE, 12, HEADER_BASE, C_DIM, C_BG, 2, 0);
+  badgeX = 12 + smoothWidth(FONT_SMALL, HEADER_TITLE, 2) + 14;
+  int w = smoothWidth(FONT_SMALL, status.c_str(), 1);
+  smoothText(FONT_SMALL, status, SCREEN_W - 12, HEADER_BASE, statusColor, C_BG, 1, 2);
+  hbX = SCREEN_W - 12 - w - 10;
+  if (HEADER_LINE) gfx->drawFastHLine(0, HEADER_H - 1, SCREEN_W, C_EDGE);
+  shownHeartbeat = !heartbeatOn;   // header was cleared: redraw dot and badge
+  shownBadge = "-";
+}
+
+// Bottom tabs: words only, the selected one bright with a blue line under it.
+// Taps are taken from above the words too (navTouchTop), so they're easy to hit.
+const int NAV_BASE = 226;
+void drawNav() {
+  int y = SCREEN_H - NAV_H;
+  int w = SCREEN_W / PAGE_COUNT;
+  gfx->fillRect(0, y, SCREEN_W, NAV_H, C_BG);
+  for (int i = 0; i < PAGE_COUNT; i++) {
+    bool on = (i == page);
+    int cx = i * w + w / 2;
+    smoothText(FONT_SMALL, PAGE_NAMES[i], cx, NAV_BASE, on ? C_TEXT : C_NAV_TEXT, C_BG, 2, 1);
+    if (on) gfx->fillRoundRect(cx - 14, NAV_BASE + 5, 28, 2, 1, C_TAB_LINE);
+  }
+}
+
+// ---------------------------------------------------------------------
+//  MAIN and FUEL: two big "hero" cards on top, a strip of four below
+// ---------------------------------------------------------------------
+const int HERO_Y = 28, HERO_W = 144, HERO_H = 118;
+const int HERO_X[2] = { 12, 164 };
+const int STRIP_X = 12, STRIP_Y = 154, STRIP_W = 296, STRIP_H = 50, STRIP_CELL = 74;
+const PidId MAIN_HERO[2]  = { P_TRANS, P_COOLANT };
+const PidId MAIN_STRIP[4] = { P_RPM, P_SPEED, P_VOLTS, P_IAT };
+const PidId FUEL_HERO[2]  = { P_LTFT1, P_LTFT2 };
+const PidId FUEL_STRIP[4] = { P_STFT1, P_STFT2, P_TPS, P_LOAD };
+String heroTopShown[2];          // what each hero's top line shows, to skip redraws
+
+bool isTemp(PidId id) { return id == P_TRANS || id == P_COOLANT || id == P_IAT; }
+bool isPct(PidId id)  { return id >= P_STFT1 && id <= P_LOAD; }
+
+// "MAX 98" for a trip max temperature
+String maxText(float c) {
+  return "MAX " + ((c == NO_TEMP) ? String("--") : String((int)roundf(cToDisplay(c))));
+}
+
+// Max text turns amber/red if the trip ever reached warning/critical
+uint16_t tripMaxColor(float c, float warnC, float critC) {
+  if (c == NO_TEMP) return C_DIM;
+  if (c >= critC) return C_CRIT;
+  if (c >= warnC) return C_WARN;
+  return C_DIM;
+}
+
+// Count a temperature toward the trip max only once two back-to-back good
+// readings agree it was at least that hot, so a single misread can't stick.
+void updateTripMax(float v) {
+  if (prevTrans != NO_TEMP) {
+    float confirmed = min(v, prevTrans);
+    if (confirmed > tripMaxTrans) {
+      tripMaxTrans = confirmed;
+      Serial.printf("New trip max trans temp: %.0f C\n", tripMaxTrans);
+    }
+  }
+  prevTrans = v;
+}
+
+// Gauge bar under a hero number. Temperatures fill from 40 C to the critical
+// limit; fuel trims grow left or right from a centre mark (full = 25 %).
+void drawHeroBar(int x, int y, PidId id, int level, uint16_t bg) {
+  const int W = 116, H = 4;
+  uint16_t track = level ? blend565(bg, C_ALARM_TEXT, 4) : C_TRACK;
+  uint16_t fill  = level ? C_ALARM_TEXT : C_OK;
+  gfx->fillRect(x, y, W, H, track);
+  Reading &r = rd[id];
+  bool show = r.valid && !r.unsupported;
+  if (id == P_LTFT1 || id == P_LTFT2) {
+    int mid = x + W / 2;
+    if (show) {
+      int len = (int)roundf(constrain(r.value / 25.0f, -1.0f, 1.0f) * (W / 2));
+      if (len > 0) gfx->fillRect(mid, y, len, H, fill);
+      if (len < 0) gfx->fillRect(mid + len, y, -len, H, fill);
+    }
+    gfx->fillRect(mid, y - 2, 1, H + 4, level ? C_ALARM_TEXT : C_DIM);
+  } else if (show) {
+    float crit = (id == P_TRANS) ? TRANS_CRIT_C : COOLANT_CRIT_C;
+    int len = (int)roundf(constrain((r.value - 40.0f) / (crit - 40.0f), 0.0f, 1.0f) * W);
+    if (len > 0) gfx->fillRect(x, y, len, H, fill);
+  }
+}
+
+void drawHero(int slot, PidId id, bool force) {
+  Reading &r = rd[id];
+  int level = alarmLevel(id);
+  String v = formatValue(id);
+
+  // Top line: label (or TRANS's "105C IN ~6 MIN" warning) left, trip max right
+  String left = LABELS[id], right = "";
+  uint16_t lc = level ? C_ALARM_TEXT : C_DIM, rc = lc;
+  int arrow = 0;
+  if (id == P_TRANS) {
+    right = maxText(tripMaxTrans);
+    if (!level) rc = tripMaxColor(tripMaxTrans, TRANS_WARN_C, TRANS_CRIT_C);
+    if (r.valid && minsToHot >= 0 && minsToHot <= TREND_SHOW_MIN) {
+      left = String((int)roundf(cToDisplay(hotTarget))) + "\xb0" + " IN ~" + String((int)ceilf(minsToHot)) + " MIN";
+      right = "";                                  // no room for both
+      if (!level) lc = C_WARN;
+    } else if (r.valid) {
+      arrow = trendDir;
+    }
+  } else if (id == P_COOLANT) {
+    right = maxText(tripMaxCoolant);
+    if (!level) rc = tripMaxColor(tripMaxCoolant, COOLANT_WARN_C, COOLANT_CRIT_C);
+  }
+  String topSig = left + "|" + right + "|" + String(lc) + "|" + String(rc) + "|" + String(arrow);
+
+  bool full  = force || level != r.shownLevel;
+  bool topCh = full || topSig != heroTopShown[slot];
+  bool valCh = full || v != r.shownText;
+  if (!topCh && !valCh) return;
+
+  int x0 = HERO_X[slot], y0 = HERO_Y;
+  uint16_t bg = level == 2 ? C_CRIT : (level == 1 ? C_WARN : C_TILE);
+  uint16_t fg = level ? C_ALARM_TEXT : C_TEXT;
+  if (full) gfx->fillRoundRect(x0, y0, HERO_W, HERO_H, TILE_RADIUS, bg);
+
+  if (topCh && cvBegin(x0 + 8, y0 + 6, 130, 19, bg)) {
+    int end = cvText(FONT_SMALL, left.c_str(), x0 + 14, y0 + 20, lc, 1);
+    if (right.length())
+      cvText(FONT_SMALL, right.c_str(), x0 + 130 - smoothWidth(FONT_SMALL, right.c_str(), 1), y0 + 20, rc, 1);
+    int ax = end + 7;                              // trend arrow after the label
+    for (int k = 0; k < 6 && arrow; k++) {
+      int row = (arrow > 0) ? y0 + 10 + k : y0 + 15 - k;
+      cvFill(ax - k / 2 - 1, row, k + 2 - (k & 1), 1, lc);
+    }
+    cvPush();
+    heroTopShown[slot] = topSig;
+  }
+
+  if (valCh && cvBegin(x0 + 8, y0 + 30, 130, 56, bg)) {
+    const int base = y0 + 82;
+    String unit = "";
+    if (r.valid && !r.unsupported) unit = isTemp(id) ? String("\xb0") + tempUnit() : String("%");
+    int vw = smoothWidth(FONT_BIG, v.c_str(), 0);
+    if (14 + vw + 3 + smoothWidth(FONT_MED, unit.c_str(), 0) > 136) unit = "";   // too wide: drop the unit
+    int end = cvText(FONT_BIG, v.c_str(), x0 + 14, base, fg, 0);
+    if (unit.length()) cvText(FONT_MED, unit.c_str(), end + 3, base - 24, level ? C_ALARM_TEXT : C_DIM, 0);
+    cvPush();
+    drawHeroBar(x0 + 14, y0 + 98, id, level, bg);
+  }
+
+  r.shownText = v;
+  r.shownLevel = level;
+}
+
+const char *stripLabel(PidId id) { return id == P_SPEED ? "KM/H" : LABELS[id]; }
+
+void drawStrip(const PidId *ids, bool force) {
+  if (force) {
+    gfx->fillRoundRect(STRIP_X, STRIP_Y, STRIP_W, STRIP_H, TILE_RADIUS, C_TILE);
+    for (int k = 1; k < 4; k++) gfx->drawFastVLine(STRIP_X + k * STRIP_CELL, STRIP_Y + 10, STRIP_H - 20, C_TRACK);
+    for (int k = 0; k < 4; k++)
+      smoothText(FONT_SMALL, stripLabel(ids[k]), STRIP_X + k * STRIP_CELL + STRIP_CELL / 2, STRIP_Y + 43, C_DIM, C_TILE, 1, 1);
+  }
+  for (int k = 0; k < 4; k++) {
+    PidId id = ids[k];
+    Reading &r = rd[id];
+    int level = alarmLevel(id);
+    String v = formatValue(id);
+    if (!force && v == r.shownText && level == r.shownLevel) continue;
+    String s = v;
+    if (r.valid && !r.unsupported) { if (isTemp(id)) s += "\xb0"; else if (isPct(id)) s += "%"; }
+    int cx = STRIP_X + k * STRIP_CELL + STRIP_CELL / 2;
+    if (cvBegin(cx - 35, STRIP_Y + 5, 70, 25, C_TILE)) {
+      uint16_t c = level == 2 ? C_CRIT : (level == 1 ? C_WARN : C_TEXT);
+      cvText(FONT_MED, s.c_str(), cx - smoothWidth(FONT_MED, s.c_str(), 0) / 2, STRIP_Y + 28, c, 0);
+      cvPush();
+    }
+    r.shownText = v;
+    r.shownLevel = level;
+  }
+}
+
+void drawGauges(const PidId *hero, const PidId *strip, bool force) {
+  drawHero(0, hero[0], force);
+  drawHero(1, hero[1], force);
+  drawStrip(strip, force);
+}
+
+// One labelled section of codes: up to 2 rows of 3, then "+N more"
+int drawCodeSection(const char *label, String *codes, int count, int y, uint16_t color) {
+  gfx->setTextSize(1);
+  gfx->setTextColor(C_DIM, C_BG);
+  gfx->setCursor(8, y);
+  gfx->print(String(label) + (count >= 0 ? " (" + String(count) + ")" : String(" (not read)")));
+  y += 10;
+  if (count <= 0) return y + 4;
+  gfx->setTextSize(2);
+  gfx->setTextColor(color, C_BG);
+  int shown = (count > 6) ? 5 : count;
+  for (int i = 0; i < shown; i++) {
+    gfx->setCursor(10 + (i % 3) * 104, y + (i / 3) * 18);
+    gfx->print(codes[i]);
+  }
+  if (count > 6) {
+    gfx->setCursor(10 + 2 * 104, y + 18);
+    gfx->print("+" + String(count - 5));
+  }
+  return y + ((shown + 2) / 3) * 18 + 2;
+}
+
+void drawCodesPage() {
+  int top = HEADER_H + 4;
+  int bottom = SCREEN_H - NAV_H - 4;
+  gfx->fillRect(0, top, SCREEN_W, bottom - top, C_BG);
+
+  // Buttons
+  int bw = 150, bh = 36, by = bottom - bh;
+  gfx->fillRoundRect(6, by, bw, bh, BUTTON_RADIUS, C_NAV_ON);
+  drawCentered("READ", 6 + bw / 2, by + 10, 2, C_TEXT, C_NAV_ON);
+  uint16_t cbg = clearArmed ? C_CRIT : C_NAV;
+  gfx->fillRoundRect(SCREEN_W - 6 - bw, by, bw, bh, BUTTON_RADIUS, cbg);
+  drawCentered(clearArmed ? "CONFIRM?" : "CLEAR", SCREEN_W - 6 - bw / 2, by + 10, 2, C_TEXT, cbg);
+
+  // Message
+  gfx->setTextSize(1);
+  gfx->setTextColor(C_DIM, C_BG);
+  gfx->setCursor(8, top + 4);
+  gfx->print(codesMsg);
+
+  // Stored codes turn the check-engine light on; pending ones haven't yet
+  int y = drawCodeSection("STORED", dtcCodes, dtcCount, top + 18, C_WARN);
+  drawCodeSection("PENDING (not confirmed yet)", pendCodes, pendCount, y, C_ACCENT);
+
+  if (clearArmed) {
+    gfx->setTextSize(1);
+    gfx->setTextColor(C_WARN, C_BG);
+    gfx->setCursor(8, by - 24);
+    gfx->print("Clearing also resets readiness monitors.");
+    gfx->setCursor(8, by - 12);
+    gfx->print("Engine OFF, key ON. Tap CONFIRM within 5 s.");
+  } else if (ff.valid) {
+    gfx->setTextSize(1);
+    gfx->setTextColor(C_DIM, C_BG);
+    gfx->setCursor(8, by - 24);
+    gfx->print("Freeze frame for " + ff.dtc + " (when it set):");
+    gfx->setTextColor(C_TEXT, C_BG);
+    gfx->setCursor(8, by - 12);
+    gfx->print(ffLine());
+  }
+}
+
+void drawPage(bool force) {
+  if (page == PAGE_MAIN)       drawGauges(MAIN_HERO, MAIN_STRIP, force);
+  else if (page == PAGE_FUEL)  drawGauges(FUEL_HERO, FUEL_STRIP, force);
+  else if (page == PAGE_CODES) { if (force) drawCodesPage(); }
+  else if (page == PAGE_MAINT) drawMaintPage(force);
+  else                         drawInfoPage(force);
+}
+
+void fullRedraw() {
+  gfx->fillScreen(C_BG);
+  shownStatus = "";
+  updateStatus();
+  drawHeartbeat();
+  drawMaintBadge();
+  drawNav();
+  drawPage(true);
+}
+
+void updateStatus() {
+  String s;
+  uint16_t c;
+  if (conn == CS_BT_CONNECTING)      { s = "BT CONNECTING...";   c = C_WARN; }
+  else if (conn == CS_ELM_INIT)      { s = "ADAPTER INIT...";    c = C_WARN; }
+  else if (!ecuSeen)                 { s = "WAITING FOR ECU";    c = C_WARN; }
+  else if (consecutiveFails >= 6)    { s = "ECU NOT RESPONDING"; c = C_CRIT; }
+  else                               { s = "ECU OK";             c = C_OK; }
+  if (s != shownStatus) {
+    drawHeader(s, c);
+    shownStatus = s;
+  }
+}
+
+// Bluetooth devices heard by the last search. When the adapter isn't found they're
+// shown as buttons, so any of them can be picked by tapping it.
+const int NEARBY_MAX = 4;
+String nearby[NEARBY_MAX];         // "NAME  AA:BB:..." lines (serial log)
+String nearbyName[NEARBY_MAX], nearbyAddr[NEARBY_MAX];
+int    nearbyCount = -1;           // -1 = no search yet
+
+String foundObdAddr = "";          // a device with an OBD-looking name seen by the last search
+String candidateAddr = "";         // address of the current connection, saved once the adapter answers
+uint32_t pickUntilMs = 0;          // pick list is up until then (0 = not shown)
+int      shownPickSecs = -1;
+const uint32_t PICK_WAIT_MS = 15000;
+uint8_t  elmInitFails = 0;
+
+// Full-screen message used during connection
+void splash(const String &line1, const String &line2) {
+  gfx->fillScreen(C_BG);
+  // Title: the boot animation's chrome "4RUNNER" lettering, with DASH under it.
+  // Falls back to the plain font if memory is short. TITLE_STYLE 1 = always plain.
+  if (TITLE_STYLE == 0 && drawTitleWordmark()) drawCentered(SUBTITLE_TEXT, SCREEN_W / 2, 74, 2, C_ACCENT, C_BG);
+  else                                         drawCentered(TITLE_TEXT, SCREEN_W / 2, 60, 3, C_ACCENT, C_BG);
+  drawCentered(line1, SCREEN_W / 2, 120, 2, C_TEXT, C_BG);
+  drawCentered(line2, SCREEN_W / 2, 150, 1, C_DIM, C_BG);
+}
+
+// =====================================================================
+//  Connection
+// =====================================================================
+// Does a Bluetooth name look like our OBD adapter? Exact match ignoring capitals,
+// so "OBDii" counts but a music transmitter never does.
+bool isObdName(const char *name) {
+  if (!name || !name[0]) return false;
+  for (const char *want : OBD_NAMES)
+    if (strcasecmp(name, want) == 0) return true;
+  return false;
+}
+
+// Auto-remember: once a device has answered as an OBD adapter (adapter setup
+// worked), its address is saved in flash, so later power-ons connect straight
+// to it in a few seconds instead of searching ~20 s. Saving only after the setup
+// works means picking the wrong device (say, an FM transmitter) is never kept.
+// If the saved address stops working (new adapter), the dash searches again.
+void rememberAdapter(const String &addr) {
+  if (addr.length() && addr != prefs.getString("obdAddr", "")) {
+    prefs.putString("obdAddr", addr);
+    Serial.println("Remembered adapter " + addr);
+  }
+}
+
+// Pick list: one button per device heard, OBD-looking names highlighted
+const int PICK_Y0 = 34, PICK_H = 42, PICK_GAP = 4;
+
+void drawPickCountdown() {
+  int secs = max(0, (int)((int32_t)(pickUntilMs - millis()) + 999) / 1000);
+  if (secs == shownPickSecs) return;
+  shownPickSecs = secs;
+  gfx->fillRect(0, 222, SCREEN_W, 12, C_BG);
+  drawCentered("Searching again in " + String(secs) + " s", SCREEN_W / 2, 224, 1, C_DIM, C_BG);
+}
+
+void showPickList(const String &msg) {
+  gfx->fillScreen(C_BG);
+  drawCentered(msg, SCREEN_W / 2, 6, 1, C_WARN, C_BG);
+  drawCentered("Tap your OBD adapter to connect:", SCREEN_W / 2, 18, 1, C_TEXT, C_BG);
+  for (int i = 0; i < nearbyCount; i++) {
+    int y = PICK_Y0 + i * (PICK_H + PICK_GAP);
+    uint16_t bg = isObdName(nearbyName[i].c_str()) ? C_NAV_ON : C_NAV;
+    gfx->fillRoundRect(6, y, SCREEN_W - 12, PICK_H, BUTTON_RADIUS, bg);
+    String n = nearbyName[i].length() ? nearbyName[i] : String("(no name)");
+    if (n.length() > 24) n = n.substring(0, 23) + "~";
+    gfx->setTextSize(2);
+    gfx->setTextColor(C_TEXT, bg);
+    gfx->setCursor(14, y + 6);
+    gfx->print(n);
+    gfx->setTextSize(1);
+    gfx->setCursor(14, y + 28);
+    gfx->print(nearbyAddr[i]);
+  }
+  pickUntilMs = millis() + PICK_WAIT_MS;
+  shownPickSecs = -1;
+  drawPickCountdown();
+}
+
+// Which pick-list row is at screen y, or -1
+int pickRowAt(int y, int count) {
+  if (y < PICK_Y0) return -1;
+  int r = (y - PICK_Y0) / (PICK_H + PICK_GAP);
+  if (r >= count || (y - PICK_Y0) % (PICK_H + PICK_GAP) >= PICK_H) return -1;
+  return r;
+}
+
+// While the pick list is up: count down, and connect to a tapped device
+void pickStep() {
+  drawPickCountdown();
+  int x = 0, y = 0;
+  bool t = readTouch(x, y);
+  if (!newPress(t, millis(), lastTouchSeenMs, fingerDown)) return;
+  int r = pickRowAt(y, nearbyCount);
+  if (r < 0) return;
+  String name = nearbyName[r].length() ? nearbyName[r] : nearbyAddr[r];
+  splash("Connecting...", name);
+  esp_task_wdt_reset();
+  if (SerialBT.connect(BTAddress(nearbyAddr[r]))) {
+    candidateAddr = nearbyAddr[r];
+    pickUntilMs = 0;
+    elmInitFails = 0;
+    conn = CS_ELM_INIT;
+  } else {
+    showPickList("Couldn't connect to " + name + ".");
+  }
+}
+
+// Order: fixed address (USE_OBD_MAC) > remembered address > exact name >
+// a device heard whose name matches ignoring capitals > the pick list.
+bool connectBluetooth() {
+  splash("Connecting...", "Looking for " OBD_BT_NAME);
+  esp_task_wdt_reset();   // each attempt can block ~30 s
+  candidateAddr = "";
+  if (USE_OBD_MAC) {
+    if (SerialBT.connect(OBD_MAC)) return true;
+    splash("Adapter not found", "Is it plugged in? Retrying...");
+    return false;
+  }
+  String saved = prefs.getString("obdAddr", "");
+  if (saved.length() && SerialBT.connect(BTAddress(saved))) { candidateAddr = saved; return true; }
+  esp_task_wdt_reset();
+  if (SerialBT.connect(OBD_BT_NAME)) {
+    listNearby();                                  // the name search saw its address
+    candidateAddr = foundObdAddr;
+    return true;
+  }
+  esp_task_wdt_reset();
+  listNearby();
+  if (foundObdAddr.length() && foundObdAddr != saved) {
+    splash("Adapter found", "Connecting to " + foundObdAddr);
+    esp_task_wdt_reset();
+    if (SerialBT.connect(BTAddress(foundObdAddr))) { candidateAddr = foundObdAddr; return true; }
+  }
+  if (nearbyCount > 0) {
+    showPickList(foundObdAddr.length() ? "Adapter seen but it didn't connect (PIN?)."
+                                       : "Adapter not found by name.");
+  } else {
+    splash("Adapter not found", "Is it plugged in? Retrying...");
+  }
+  return false;
+}
+
+// One line of the nearby list: name (or "(no name)") and address, max 50 chars
+String nearbyLine(const char *name, const char *addr) {
+  String n = (name && name[0]) ? String(name) : String("(no name)");
+  if (n.length() > 24) n = n.substring(0, 23) + "~";
+  return n + "  " + addr;
+}
+
+// Collects the classic Bluetooth devices heard during the connect attempt (it
+// searches ~20 s for OBD_BT_NAME and keeps everything it hears). Nothing extra is
+// sent; it only reads names. Also printed on the serial monitor.
+// Phones and Macs usually don't answer this kind of search, so an empty list is normal.
+void listNearby() {
+  BTScanResults *res = SerialBT.getScanResults();
+  nearbyCount = 0;
+  foundObdAddr = "";
+  if (!res) return;
+  Serial.printf("Bluetooth scan: %d device(s)\n", res->getCount());
+  for (int i = 0; i < res->getCount(); i++) {
+    BTAdvertisedDevice *d = res->getDevice(i);
+    if (!d) continue;
+    String addr = d->getAddress().toString(true);
+    String name = d->haveName() ? String(d->getName().c_str()) : String("");
+    String line = nearbyLine(name.c_str(), addr.c_str());
+    Serial.println("  " + line);
+    if (nearbyCount < NEARBY_MAX) {
+      nearby[nearbyCount] = line;
+      nearbyName[nearbyCount] = name;
+      nearbyAddr[nearbyCount] = addr;
+      nearbyCount++;
+    }
+    if (foundObdAddr.length() == 0 && isObdName(name.c_str())) foundObdAddr = addr;
+  }
+}
+
+bool initElm() {
+  splash("Adapter found", "Starting OBD link (K-line init can take ~5 s)");
+  esp_task_wdt_reset();   // adapter init can block ~60 s worst case
+  // protocol '0' = auto. The '99 4Runner uses ISO 9141-2, which auto finds.
+  // begin() allocates the reply buffer every time it's called, so it runs once;
+  // reconnects only re-run the adapter setup.
+  bool ok;
+  if (!elmStarted) { ok = elm.begin(SerialBT, false, 4000, '0'); elmStarted = true; }
+  else             ok = elm.initializeELM('0');
+  if (!ok) {
+    splash("Adapter not responding", "Retrying...");
+    return false;
+  }
+  return true;
+}
+
+// Clears everything tied to the current link. Trip values (max temps, km,
+// thermostat verdict, battery at key-on) are kept: they belong to the power-on.
+void resetReadings() {
+  for (int i = 0; i < P_COUNT; i++) {
+    rd[i].valid = false;
+    rd[i].unsupported = false;
+    rd[i].noData = 0;
+    rd[i].oddCount = 0;
+    rd[i].lastTryMs = 0;
+    rd[i].lastGoodMs = 0;
+    rd[i].alarmLatch = 0;
+    rd[i].shownText = "";
+    rd[i].shownLevel = -1;
+  }
+  ecuSeen = false;
+  consecutiveFails = 0;
+  queryInFlight = false;
+  pending = PA_NONE;
+  clearArmed = false;
+  armed = -1;
+  lastSpeedMs = 0;
+  lastTransMs = 0;
+  prevTrans = NO_TEMP;
+  prevCoolant = NO_TEMP;
+  ftOut[0] = ftOut[1] = 0;
+  trCount = 0;
+  trendDir = 0;
+  minsToHot = -1;
+  lastRestV = NO_TEMP;
+  engineRunSince = 0;
+}
+
+// =====================================================================
+//  Polling (non-blocking — one PID at a time)
+// =====================================================================
+const PidId *pollList(uint8_t &n) {
+  switch (page) {
+    case PAGE_FUEL:  n = sizeof(POLL_FUEL)  / sizeof(PidId); return POLL_FUEL;
+    case PAGE_CODES:
+    case PAGE_MAINT:
+    case PAGE_INFO:  n = sizeof(POLL_CODES) / sizeof(PidId); return POLL_CODES;
+    default:         n = sizeof(POLL_MAIN)  / sizeof(PidId); return POLL_MAIN;
+  }
+}
+
+bool engineWarm() { return rd[P_COOLANT].valid && rd[P_COOLANT].value >= FT_WARM_C; }
+
+void pickNextPid() {
+  // Slow lane: one long-term fuel trim every 15 s, alternating banks, so the
+  // fuel trim watch runs on every page without slowing the main tiles.
+  if (page != PAGE_FUEL && millis() - lastSlowPollMs > 15000) {
+    lastSlowPollMs = millis();
+    PidId id = (slowIdx++ % 2) ? P_LTFT2 : P_LTFT1;
+    if (onTruck(id) && !(rd[id].unsupported && millis() - rd[id].lastTryMs < 30000)) { curPid = id; return; }
+  }
+  uint8_t n;
+  const PidId *list = pollList(n);
+  for (uint8_t tries = 0; tries < n; tries++) {
+    pollIndex = (pollIndex + 1) % n;
+    PidId id = list[pollIndex];
+    // Unsupported PIDs get retried every 30 s in case the ECU just wasn't ready
+    if (!onTruck(id)) continue;   // the scan said this truck doesn't report it
+    if (rd[id].unsupported && millis() - rd[id].lastTryMs < 30000) continue;
+    curPid = id;
+    return;
+  }
+  curPid = list[pollIndex];
+}
+
+// Bookkeeping for a checked, believable value
+void acceptReading(PidId id, float v) {
+  Reading &r = rd[id];
+  r.value = v;
+  r.valid = true;
+  r.lastGoodMs = millis();
+  r.unsupported = false;
+  r.noData = 0;
+  if (id == P_TRANS)   { updateTripMax(v); addTransHeat(v); addTransSample(v); }
+  if (id == P_COOLANT) updateCoolantTrip(v);
+  if (id == P_LTFT1)   checkFuelTrim(0, v);
+  if (id == P_LTFT2)   checkFuelTrim(1, v);
+  if (id == P_SPEED)   addDistance(v);   // in range (0-200) by now
+  if (id == P_RPM)     engineRunSince = (v > 500) ? (engineRunSince ? engineRunSince : millis()) : 0;
+  if (id == P_VOLTS)   updateBattery(v);
+}
+
+// No usable value this time: break the back-to-back pairs that need two
+// readings in a row (trip max, heat minutes, km count, thermostat max).
+void breakPairs(PidId id) {
+  if (id == P_TRANS)   { prevTrans = NO_TEMP; lastTransMs = 0; }
+  if (id == P_COOLANT) prevCoolant = NO_TEMP;
+  if (id == P_SPEED)   lastSpeedMs = 0;
+}
+
+// Values expire by age, so a quiet ECU (key off) shows "--" within STALE_MS
+// instead of an old number. N/A is only for readings the truck says it lacks.
+void expireReadings() {
+  uint32_t now = millis();
+  for (int i = 0; i < P_COUNT; i++) {
+    if (rd[i].valid && now - rd[i].lastGoodMs > STALE_MS) {
+      rd[i].valid = false;
+      if (i == P_RPM) engineRunSince = 0;
+    }
+  }
+}
+
+// One reading at a time, without blocking: send the request, then check for the
+// reply on each loop pass. ELMduino's per-PID helpers aren't used because on a
+// reply without the expected header they hand back the previous reading's value.
+void pollStep() {
+  if (!queryInFlight) {
+    pickNextPid();
+    elm.sendCommand(SPEC[curPid].cmd);
+    queryInFlight = true;
+    return;
+  }
+  int8_t st = elm.get_response();
+  if (st == ELM_GETTING_MSG) return;  // still waiting
+
+  queryInFlight = false;
+  Reading &r = rd[curPid];
+  r.lastTryMs = millis();
+  bool fromEcu = (curPid != P_VOLTS);   // volts come from the adapter, not the ECU
+
+  float v = 0;
+  int got = (st == ELM_SUCCESS) ? decodeReply(SPEC[curPid].fmt, SPEC[curPid].hdr, SPEC[curPid].nBytes, elm.payload, v)
+          : (st == ELM_NO_DATA) ? -1 : 0;
+
+  if (got == 1) {
+    if (curPid == P_SPEED) v *= SPEED_CORRECTION;   // tire-size correction
+    if (curPid == P_VOLTS) v += BATT_V_OFFSET;
+    bool inRange = (v >= SPEC[curPid].lo && v <= SPEC[curPid].hi);
+    // An out-of-range temperature is believed only when the next reply agrees;
+    // until then the previous value (and any alarm) stays up, so a genuinely
+    // hot trans stays red. Other readings out of range are always dropped.
+    bool isTemp = (SPEC[curPid].fmt == F_TEMP || SPEC[curPid].fmt == F_TRANS);
+    if (inRange || (isTemp && ++r.oddCount >= 2)) {
+      r.oddCount = inRange ? 0 : 2;
+      acceptReading(curPid, v);
+    } else {
+      breakPairs(curPid);
+    }
+  } else {
+    r.oddCount = 0;
+    breakPairs(curPid);
+    // NO DATA (or Toyota's "00" for trans) means "the truck doesn't have it",
+    // but only while other readings are coming in. Timeouts and junk don't count,
+    // and a quiet ECU (key off) never turns tiles into N/A.
+    bool ecuTalking = ecuSeen && millis() - lastEcuOkMs < 5000;
+    if (got == -1 && fromEcu && ecuTalking && ++r.noData >= NO_DATA_LIMIT) {
+      r.unsupported = true;
+      r.valid = false;
+    }
+  }
+
+  if (!fromEcu) return;
+  if (got == 1) {
+    ecuSeen = true;
+    lastEcuOkMs = millis();
+    consecutiveFails = 0;
+    heartbeatOn = !heartbeatOn;
+  } else if (consecutiveFails < 255) {
+    consecutiveFails++;
+  }
+}
+
+// =====================================================================
+//  Trouble codes
+// =====================================================================
+String decodeDtc(uint8_t a, uint8_t b) {
+  const char sys[4] = { 'P', 'C', 'B', 'U' };
+  char buf[6];
+  snprintf(buf, sizeof(buf), "%c%01X%01X%02X", sys[(a >> 6) & 0x03], (a >> 4) & 0x03, a & 0x0F, b);
+  return String(buf);
+}
+
+uint8_t hexByte(const String &s, int i) {
+  return (uint8_t)strtoul(s.substring(i, i + 2).c_str(), nullptr, 16);
+}
+
+// Mode 03 / 07 replies on ISO 9141 come as frames "43 AA BB CC DD EE FF" (or "47 ..."
+// for pending), 3 codes per frame. ELMduino strips spaces and line breaks, so frames
+// arrive joined together but still byte-aligned.
+// Returns true only for a real answer: at least one complete frame and no refusal
+// ("7F 03 xx"). A frame of all zeros is a real "no codes"; junk, an empty reply or
+// a cut-off frame is not, so it can never read as an all-clear.
+// An ELM reply as bare hex digits, with the adapter's status words removed
+String replyHex(const char *payload) {
+  String raw = String(payload);
+  raw.toUpperCase();
+  raw.replace("SEARCHING...", "");
+  raw.replace("BUSINIT:", "");
+  raw.replace("...OK", "");
+  String hex = "";
+  for (unsigned i = 0; i < raw.length(); i++) {
+    char ch = raw[i];
+    if (isxdigit(ch)) hex += ch;
+  }
+  return hex;
+}
+
+bool parseCodes(const char *payload, const char *frameId, String *out, int &count) {
+  String hex = replyHex(payload);
+  count = 0;
+  if (hex.substring(0, 2) == "7F") return false; // negative response: the ECU refused
+  bool frames = false;
+  unsigned i = 0;
+  while (i + 2 <= hex.length()) {
+    if (hex.substring(i, i + 2) == frameId) {
+      i += 2;
+      unsigned left = hex.length() - i;          // a full frame is 3 codes = 12 digits;
+      if (left < 12 && (left < 4 || left % 4)) return false;   // allow whole codes, not a cut-off one
+      frames = true;
+      for (int k = 0; k < 3 && i + 4 <= hex.length(); k++, i += 4) {
+        uint8_t a = hexByte(hex, i), b = hexByte(hex, i + 2);
+        if ((a | b) == 0) continue;            // padding
+        String code = decodeDtc(a, b);
+        bool dup = false;
+        for (int d = 0; d < count; d++) if (out[d] == code) dup = true;
+        if (!dup && count < MAX_CODES) out[count++] = code;
+      }
+    } else {
+      i += 2;
+    }
+  }
+  return frames;
+}
+
+// Did the ECU confirm a mode 04 clear? It answers "44"; a refusal is "7F 04 xx".
+bool clearConfirmed(const char *payload) {
+  return replyHex(payload).substring(0, 2) == "44";
+}
+
+// Sends mode 03 or 07 and fills the list. Returns false unless the ECU gave a
+// real answer; on false the list is left as it was.
+bool readCodeList(const char *mode, const char *frameId, String *out, int &count) {
+  esp_task_wdt_reset();
+  if (elm.sendCommand_Blocking(mode) != ELM_SUCCESS) return false;
+  String tmp[MAX_CODES];
+  int n = 0;
+  if (!parseCodes(elm.payload, frameId, tmp, n)) return false;
+  for (int i = 0; i < n; i++) out[i] = tmp[i];
+  count = n;
+  return true;
+}
+
+void showCodes() { if (page == PAGE_CODES) drawCodesPage(); }
+
+void doReadCodes() {
+  codesMsg = "Reading...";
+  showCodes();
+  bool okStored  = readCodeList("03", "43", dtcCodes, dtcCount);
+  bool okPending = readCodeList("07", "47", pendCodes, pendCount);
+  if (!okStored)  dtcCount = -1;         // shown as "not read" rather than an old list
+  if (!okPending) pendCount = -1;
+  ff.valid = false;
+  if (okStored && dtcCount > 0) readFreezeFrame();
+  bool any = (okStored && dtcCount > 0) || (okPending && pendCount > 0);
+  if (!okStored && !okPending)  codesMsg = "No answer. Key ON? Try again.";
+  else if (okStored && okPending) codesMsg = any ? "Look codes up before clearing."
+                                                 : "ECU reports no stored or pending codes.";
+  else if (okStored)            codesMsg = any ? "Look codes up first. Pending: no answer."
+                                               : "No stored codes. Pending: no answer.";
+  else                          codesMsg = "Stored codes: no answer. Try again.";
+  showCodes();
+}
+
+// Background check for pending codes, so they show up before the check-engine light.
+// A failed check leaves the last known list alone.
+void doAutoPending() {
+  if (readCodeList("07", "47", pendCodes, pendCount)) showCodes();
+}
+
+void doClearCodes() {
+  codesMsg = "Clearing...";
+  showCodes();
+  esp_task_wdt_reset();
+  int8_t s = elm.sendCommand_Blocking("04");
+  if (s == ELM_SUCCESS && clearConfirmed(elm.payload)) {
+    dtcCount = 0;
+    pendCount = 0;                       // mode 04 clears pending codes too
+    ff.valid = false;                    // and the freeze frame
+    codesMsg = "Codes cleared. Monitors reset - drive to re-ready.";
+    beep(1500, 120);
+  } else if (s == ELM_SUCCESS) {
+    codesMsg = "Truck refused. Engine off, key ON, retry.";
+  } else {
+    codesMsg = "No confirmation. Tap READ to check.";
+  }
+  showCodes();
+}
+
+// =====================================================================
+//  Heartbeat + oil reminder
+// =====================================================================
+// Small dot left of the status text. It flips colour on every fresh reading,
+// so if it stops blinking the dash (or the link) has frozen.
+void drawHeartbeat() {
+  if (heartbeatOn == shownHeartbeat) return;
+  gfx->fillCircle(hbX, HEADER_BASE - 6, 3, heartbeatOn ? C_OK : C_EDGE);
+  shownHeartbeat = heartbeatOn;
+}
+
+long odoKm()     { return (long)(odoM / 1000.0); }
+bool oilKnown()  { return odoKnown && oilAtM != UNSET; }
+long oilLeftKm() { return (long)(oilAtM / 1000) + OIL_INTERVAL_KM - odoKm(); }
+
+// -1 not set up, 0 fine, 1 due soon, 2 overdue
+int oilLevel() {
+  if (!oilKnown()) return -1;
+  long left = oilLeftKm();
+  if (left <= 0) return 2;
+  if (left <= OIL_WARN_KM) return 1;
+  return 0;
+}
+
+String fmtKm(long km) {
+  String s = String(km);
+  for (int i = (int)s.length() - 3; i > 0; i -= 3) s = s.substring(0, i) + "," + s.substring(i);
+  return s + " km";
+}
+
+// Header badge for maintenance items that need attention. If several are
+// active they take turns, 3 s each.
+void drawMaintBadge() {
+  // Checked 4 times a second (it builds text), or at once after a header redraw
+  static uint32_t lastCheckMs = 0;
+  if (shownBadge != "-" && millis() - lastCheckMs < 250) return;
+  lastCheckMs = millis();
+  String items[8];
+  uint16_t cols[8];
+  int n = 0;
+  int lvl = oilLevel();
+  if (lvl == 2)      { items[n] = "OIL DUE"; cols[n++] = C_CRIT; }
+  else if (lvl == 1) { items[n] = "OIL " + String(oilLeftKm()) + " KM"; cols[n++] = C_WARN; }
+  if (thermo == TH_CHECK)                  { items[n] = "THERMOSTAT?"; cols[n++] = C_WARN; }
+  if (heatSec / 60 >= TRANS_HEAT_LIMIT_MIN) { items[n] = "TRANS FLUID"; cols[n++] = C_WARN; }
+  if (ftFlag[0] || ftFlag[1])               { items[n] = "FUEL TRIM";   cols[n++] = C_WARN; }
+  if (pendCount > 0)                        { items[n] = "PENDING CODE"; cols[n++] = C_WARN; }
+  if (keyOnV != NO_TEMP && keyOnV < BATT_WEAK_V) { items[n] = "BATTERY WEAK"; cols[n++] = C_WARN; }
+  if (rd[P_TRANS].valid && minsToHot >= 0 && minsToHot <= 5) {
+    items[n] = "TRANS " + String((int)roundf(cToDisplay(hotTarget))) + " ~" + String((int)ceilf(minsToHot)) + "MIN";
+    cols[n++] = C_WARN;
+  }
+
+  String s = "";
+  uint16_t c = C_DIM;
+  if (n) { int i = (millis() / 3000) % n; s = items[i]; c = cols[i]; }
+  if (s == shownBadge) return;
+  // Between the name and the status; drawn off-screen first, so no flicker
+  if (cvBegin(badgeX, 2, max(1, hbX - 8 - badgeX), HEADER_H - 3, C_BG)) {
+    cvText(FONT_SMALL, s.c_str(), badgeX, HEADER_BASE, c, 1);
+    cvPush();
+  }
+  shownBadge = s;
+}
+
+// --- Saved values (ESP32 flash via Preferences; survives power-off) ---
+void loadMaint() {
+  prefs.begin("dash", false);
+  uint32_t o = prefs.getUInt("odoM", UNSET);
+  if (o != UNSET) { odoM = o; odoKnown = true; savedOdoM = o; }
+  oilAtM = prefs.getUInt("oilAtM", UNSET);
+  heatSec = savedHeatSec = prefs.getUInt("heatS", 0);
+  dimMode = (DimMode)constrain(prefs.getUChar("dimMode", DIM_AUTO), 0, 2);
+  ledMode = (LedMode)constrain(prefs.getUChar("ledMode", LED_STATUS), 0, 2);
+  if (prefs.getBytesLength("pidMask") == sizeof(pidMask)) {
+    prefs.getBytes("pidMask", pidMask, sizeof(pidMask));
+    scanned = true;
+  }
+}
+
+void saveOdo() {
+  if (!odoKnown) return;
+  savedOdoM = (uint32_t)odoM;
+  prefs.putUInt("odoM", savedOdoM);
+}
+
+void setOdoKm(long km)   { odoM = km * 1000.0; odoKnown = true; saveOdo(); }
+void setOilAtKm(long km) { oilAtM = (uint32_t)(km * 1000); prefs.putUInt("oilAtM", oilAtM); }
+
+// Distance from two back-to-back speed readings: average speed x time between them.
+// Gaps over 5 s (reading codes, link dropped) are skipped, so the count errs low.
+// Also counts this trip's driving time (both readings above 20 km/h) for the thermostat check.
+void addDistance(float kph) {
+  uint32_t now = millis();
+  if (lastSpeedMs && now - lastSpeedMs <= 5000) {
+    uint32_t dt = now - lastSpeedMs;
+    if (odoKnown) odoM += (kph + lastSpeedKph) / 2.0 * dt / 3600.0;   // km/h * ms / 3600 = m
+    if (kph > 20 && lastSpeedKph > 20) { driveMs += dt; checkThermostatDeadline(); }
+  }
+  lastSpeedMs = now;
+  lastSpeedKph = kph;
+}
+
+// Trans heat: time between two back-to-back readings that are both >= TRANS_HOT_C.
+// Gaps over 10 s are skipped.
+void addTransHeat(float v) {
+  uint32_t now = millis();
+  if (lastTransMs && now - lastTransMs <= 10000 && v >= TRANS_HOT_C && lastTransC >= TRANS_HOT_C) {
+    heatMsPending += now - lastTransMs;
+    heatSec += heatMsPending / 1000;
+    heatMsPending %= 1000;
+  }
+  lastTransMs = now;
+  lastTransC = v;
+}
+
+void saveHeat() { savedHeatSec = heatSec; prefs.putUInt("heatS", heatSec); }
+
+// Thermostat: this trip's max coolant, with the same two-in-a-row guard as trans max
+void updateCoolantTrip(float v) {
+  if (prevCoolant != NO_TEMP) {
+    float c = min(v, prevCoolant);
+    if (c > tripMaxCoolant) tripMaxCoolant = c;
+  }
+  prevCoolant = v;
+  if (thermo == TH_PENDING && tripMaxCoolant >= THERMO_OK_C) thermo = TH_OK;
+}
+
+// Fuel trim watch: positive = ECU adding fuel (running lean), negative = taking it
+// away (running rich). Flags a bank after 3 out-of-range readings in a row, warm only.
+void checkFuelTrim(int bank, float v) {
+  if (!engineWarm()) return;
+  ftSeen[bank] = true;
+  if (fabsf(v) >= FT_WARN_PCT) {
+    if (++ftOut[bank] >= 3 && !ftFlag[bank]) { ftFlag[bank] = true; ftFlagVal[bank] = v; }
+  } else {
+    ftOut[bank] = 0;
+  }
+}
+
+// After THERMO_DRIVE_MIN of driving the verdict is fixed for the rest of the trip
+// No coolant reading at all this trip means no verdict, not a false CHECK.
+void checkThermostatDeadline() {
+  if (thermo == TH_PENDING && driveMs >= THERMO_DRIVE_MIN * 60000UL && tripMaxCoolant != NO_TEMP)
+    thermo = (tripMaxCoolant >= THERMO_OK_C) ? TH_OK : TH_CHECK;
+}
+
+// Save odometer every 500 m and heat every 60 s while driving, and both whenever
+// the truck stops. Keying off mid-drive loses at most that much.
+void maybeSaveMaint() {
+  bool stopped = rd[P_SPEED].valid && rd[P_SPEED].value < 1;
+  if (odoKnown) {
+    double unsaved = odoM - savedOdoM;
+    if (unsaved >= 500 || (stopped && unsaved >= 10)) saveOdo();
+  }
+  if (heatSec - savedHeatSec >= 60 || (stopped && heatSec != savedHeatSec)) saveHeat();
+}
+
+// --- MAINT page ---
+const int MB_H = 36;
+const int MB_N = 4;   // SET ODOMETER, SET LAST OIL, OIL CHANGED, ATF CHANGED
+void maintButtons(int &by, int &bw) {
+  by = SCREEN_H - NAV_H - 4 - MB_H;
+  bw = (SCREEN_W - 4 * (MB_N + 1)) / MB_N;
+}
+
+void maintRow(int y, const String &label, const String &val, uint16_t vc) {
+  gfx->setTextSize(1);
+  gfx->setTextColor(C_DIM, C_BG);
+  gfx->setCursor(8, y + 4);
+  gfx->print(label);
+  gfx->setTextSize(2);
+  gfx->setTextColor(vc, C_BG);
+  gfx->setCursor(SCREEN_W - 8 - textW(val, 2), y);
+  gfx->print(val);
+}
+
+String oilText(uint16_t &c) {
+  int lvl = oilLevel();
+  if (lvl < 0)  { c = C_DIM; return odoKnown ? "set last oil" : "set odometer"; }
+  if (lvl == 2) { c = C_CRIT; return "overdue " + fmtKm(-oilLeftKm()); }
+  c = lvl ? C_WARN : C_OK;
+  return "due in " + fmtKm(oilLeftKm());
+}
+
+String heatText(uint16_t &c) {
+  long m = heatSec / 60;
+  c = (m >= TRANS_HEAT_LIMIT_MIN) ? C_WARN : C_TEXT;
+  return String(m) + " / " + String(TRANS_HEAT_LIMIT_MIN) + " min";
+}
+
+String trimText(uint16_t &c) {
+  if (ftFlag[0] || ftFlag[1]) {
+    c = C_WARN;
+    String t = "CHECK";
+    for (int b = 0; b < 2; b++)
+      if (ftFlag[b]) t += " B" + String(b + 1) + (ftFlagVal[b] > 0 ? "+" : "") + String((int)roundf(ftFlagVal[b]));
+    return t + "%";
+  }
+  c = C_TEXT;
+  if (!engineWarm()) return "after warm-up";
+  if (!onTruck(P_LTFT1) && !onTruck(P_LTFT2)) return "not reported";
+  if (!ftSeen[0] && !ftSeen[1]) return "reading...";
+  c = C_OK;
+  return "OK";
+}
+
+String thermoText(uint16_t &c) {
+  String t = (tripMaxCoolant == NO_TEMP) ? String("--")
+                                         : String((int)roundf(cToDisplay(tripMaxCoolant)));
+  t += String(" ") + tempUnit();
+  if (thermo == TH_OK)    { c = C_OK;   return "OK (" + t + ")"; }
+  if (thermo == TH_CHECK) { c = C_WARN; return "CHECK (" + t + ")"; }
+  c = C_TEXT;
+  if (driveMs == 0) return "drive to check";
+  if (driveMs >= THERMO_DRIVE_MIN * 60000UL) return "no coolant data";
+  return "warming " + String(driveMs / 60000) + "/" + String(THERMO_DRIVE_MIN) + " min";
+}
+
+// Keypad: two rows of five digits, then DEL / CANCEL / OK
+const char *KP_KEYS[13] = { "1","2","3","4","5","6","7","8","9","0","DEL","CANCEL","OK" };
+
+void keyRect(int k, int &x, int &y, int &w, int &h) {
+  h = 36;
+  if (k < 10) { w = (SCREEN_W - 24) / 5; x = 4 + (k % 5) * (w + 4); y = 76 + (k / 5) * 40; }
+  else        { w = (SCREEN_W - 16) / 3; x = 4 + (k - 10) * (w + 4); y = 156; }
+}
+
+void drawKeypadEntry() {
+  gfx->fillRect(0, 40, SCREEN_W, 32, C_BG);
+  String s = kpEntry.length() ? fmtKm(kpEntry.toInt()) : String("_ km");
+  drawCentered(s, SCREEN_W / 2, 44, 3, C_TEXT, C_BG);
+}
+
+void drawKeypad() {
+  int top = HEADER_H + 4, bottom = SCREEN_H - NAV_H - 4;
+  gfx->fillRect(0, top, SCREEN_W, bottom - top, C_BG);
+  drawCentered(keypad == KP_ODO ? "Enter the odometer reading (km)"
+                                : "Odometer at the last oil change (km)",
+               SCREEN_W / 2, top + 4, 1, C_DIM, C_BG);
+  drawKeypadEntry();
+  for (int k = 0; k < 13; k++) {
+    int x, y, w, h;
+    keyRect(k, x, y, w, h);
+    uint16_t bg = (k == 12) ? C_NAV_ON : C_NAV;
+    gfx->fillRoundRect(x, y, w, h, BUTTON_RADIUS, bg);
+    drawCentered(KP_KEYS[k], x + w / 2, y + 11, 2, C_TEXT, bg);
+  }
+}
+
+void drawMaintPage(bool force) {
+  if (keypad != KP_NONE) { if (force) drawKeypad(); return; }
+  static uint32_t lastCheckMs = 0;
+  if (!force && millis() - lastCheckMs < 250) return;   // values change slowly
+  lastCheckMs = millis();
+
+  uint16_t oc, hc, tc, fc;
+  String odoS  = odoKnown ? fmtKm(odoKm()) : String("not set");
+  String lastS = (oilAtM != UNSET) ? fmtKm(oilAtM / 1000) : String("not set");
+  String oilS  = oilText(oc), heatS = heatText(hc), thS = thermoText(tc), ftS = trimText(fc);
+
+  // Redraw only when something shown has changed
+  String sig = odoS + "|" + lastS + "|" + oilS + "|" + heatS + "|" + thS + "|" + ftS + "|" + maintMsg + "|" + String(armed);
+  if (!force && sig == shownMaintSig) return;
+  shownMaintSig = sig;
+
+  int top = HEADER_H + 4, bottom = SCREEN_H - NAV_H - 4;
+  gfx->fillRect(0, top, SCREEN_W, bottom - top, C_BG);
+
+  String heatLabel = "TRANS >" + String((int)roundf(cToDisplay(TRANS_HOT_C))) + " " + tempUnit();
+  maintRow(top + 4,   "ODOMETER (EST.)", odoS,  C_TEXT);
+  maintRow(top + 25,  "LAST OIL CHANGE", lastS, C_TEXT);
+  maintRow(top + 46,  "OIL",             oilS,  oc);
+  maintRow(top + 67,  heatLabel,         heatS, hc);
+  maintRow(top + 88,  "THERMOSTAT",      thS,   tc);
+  maintRow(top + 109, "FUEL TRIM",       ftS,   fc);
+
+  int by, bw;
+  maintButtons(by, bw);
+  gfx->setTextSize(1);
+  gfx->setCursor(8, by - 14);
+  if (armed >= 0) {
+    gfx->setTextColor(C_WARN, C_BG);
+    gfx->print("Tap CONFIRM within 5 s to log it.");
+  } else {
+    gfx->setTextColor(C_DIM, C_BG);
+    gfx->print(maintMsg.length() ? maintMsg : String("Km and heat count only while the dash is on."));
+  }
+
+  const char *labels[MB_N] = { "SET ODOMETER", "SET LAST OIL", "OIL CHANGED", "ATF CHANGED" };
+  for (int i = 0; i < MB_N; i++) {
+    int x = 4 + i * (bw + 4);
+    bool isArmed = (armed == i);
+    uint16_t bg = isArmed ? C_CRIT : (i < 2 ? C_NAV : C_NAV_ON);
+    gfx->fillRoundRect(x, by, bw, MB_H, BUTTON_RADIUS, bg);
+    drawCentered(isArmed ? "CONFIRM?" : labels[i], x + bw / 2, by + 14, 1, C_TEXT, bg);
+  }
+}
+
+void keypadTap(int x, int y) {
+  for (int k = 0; k < 13; k++) {
+    int kx, ky, kw, kh;
+    keyRect(k, kx, ky, kw, kh);
+    if (x < kx || x >= kx + kw || y < ky || y >= ky + kh) continue;
+
+    if (k < 10) {                                   // digit
+      if (kpEntry.length() < 6 && !(kpEntry.length() == 0 && k == 9)) {   // up to 999,999 km
+        kpEntry += KP_KEYS[k];
+        drawKeypadEntry();
+      }
+    } else if (k == 10) {                           // DEL
+      if (kpEntry.length()) kpEntry.remove(kpEntry.length() - 1);
+      drawKeypadEntry();
+    } else {                                        // CANCEL or OK
+      if (k == 12 && kpEntry.length()) {
+        long km = kpEntry.toInt();
+        if (keypad == KP_ODO) {
+          setOdoKm(km);
+          maintMsg = (oilAtM != UNSET && (uint32_t)(km * 1000) < oilAtM)
+                       ? "Saved. It's below the last oil change - check."
+                       : "Odometer saved.";
+        } else if (odoKnown && km > odoKm()) {
+          maintMsg = "Not saved: that's past the current odometer.";
+        } else {
+          setOilAtKm(km);
+          maintMsg = "Last oil change saved.";
+        }
+      }
+      keypad = KP_NONE;
+      drawMaintPage(true);
+    }
+    return;
+  }
+}
+
+void maintTap(int x, int y) {
+  if (keypad != KP_NONE) { keypadTap(x, y); return; }
+  int by, bw;
+  maintButtons(by, bw);
+  if (y < by - BTN_TOUCH_PAD) return;
+  int b = constrain(x / (SCREEN_W / MB_N), 0, MB_N - 1);
+  maintMsg = "";
+  if (b < 2) {
+    armed = -1;
+    keypad = (b == 0) ? KP_ODO : KP_OIL;
+    kpEntry = "";
+  } else if (b == 2 && !odoKnown) {
+    maintMsg = "Set the odometer first.";
+  } else if (armed != b) {
+    armed = b;                                     // two-tap confirm, like clearing codes
+    armedAt = millis();
+  } else if (!confirmReady(armedAt)) {
+    return;                                        // too soon: not a deliberate second tap
+  } else {
+    armed = -1;
+    if (b == 2) {
+      setOilAtKm(odoKm());
+      maintMsg = "Oil change logged at " + fmtKm(odoKm()) + ".";
+    } else {
+      heatSec = 0;
+      heatMsPending = 0;
+      saveHeat();
+      maintMsg = "Trans fluid change logged. Heat count reset.";
+    }
+    beep(1500, 120);
+  }
+  drawMaintPage(true);
+}
+
+// =====================================================================
+//  Pure helpers (also exercised by the host tests in ../tests)
+// =====================================================================
+// Is `pid` set in a mode 01 support mask? mask[0] covers PIDs 01-20 (MSB = 01),
+// mask[1] 21-40, mask[2] 41-60. PID 0 and anything past 60 count as supported.
+bool maskHasPid(const uint32_t *mask, uint8_t pid) {
+  if (pid == 0) return true;
+  int idx = (pid - 1) / 32;
+  if (idx > 2) return true;
+  return (mask[idx] >> (31 - (pid - 1) % 32)) & 1;
+}
+
+// Reads n hex bytes that follow `hdr` in an ELM reply (spaces already stripped)
+bool hexAfter(const char *payload, const char *hdr, int n, uint8_t *out) {
+  const char *p = strstr(payload, hdr);
+  if (!p) return false;
+  p += strlen(hdr);
+  for (int i = 0; i < n; i++, p += 2) {
+    if (!isxdigit((unsigned char)p[0]) || !isxdigit((unsigned char)p[1])) return false;
+    char h[3] = { p[0], p[1], '\0' };
+    out[i] = (uint8_t)strtoul(h, nullptr, 16);
+  }
+  return true;
+}
+
+// Adapter voltage reply, e.g. "12.6V" (or "ATRV12.6V" if echo is on). Strict:
+// digits, optional decimals, then V, nothing else.
+bool parseVolts(const char *payload, float &v) {
+  const char *p = payload;
+  if (strncmp(p, "ATRV", 4) == 0) p += 4;
+  const char *start = p;
+  int digits = 0, dots = 0;
+  for (; *p && *p != 'V'; p++) {
+    if (isdigit((unsigned char)*p)) digits++;
+    else if (*p == '.' && dots == 0) dots++;
+    else return false;
+  }
+  if (*p != 'V' || p[1] != '\0' || digits == 0) return false;
+  v = (float)strtod(start, nullptr);
+  return true;
+}
+
+// Decodes one reading's reply. Returns 1 with the value in v, 0 if the reply
+// isn't the one asked for (junk, "?", someone else's header, too short), or
+// -1 for "no data" (Toyota answers trans temp with raw 00 when it has none).
+int decodeReply(uint8_t fmt, const char *hdr, int nBytes, const char *payload, float &v) {
+  if (fmt == F_VOLTS) return parseVolts(payload, v) ? 1 : 0;
+  uint8_t b[2] = { 0, 0 };
+  if (nBytes > 2 || !hexAfter(payload, hdr, nBytes, b)) return 0;
+  switch (fmt) {
+    case F_TRANS: if (b[0] == 0) return -1; v = b[0] - 40.0f; break;
+    case F_TEMP:  v = b[0] - 40.0f; break;
+    case F_RPM:   v = ((b[0] << 8) | b[1]) / 4.0f; break;
+    case F_TRIM:  v = (b[0] - 128) * 100.0f / 128.0f; break;
+    case F_PCT:   v = b[0] * 100.0f / 255.0f; break;
+    default:      v = b[0]; break;
+  }
+  return 1;
+}
+
+// Least-squares slope of v over t (ms), in units per minute. Needs n >= 2.
+float slopePerMin(const uint32_t *t, const float *v, int n) {
+  double mt = 0, mv = 0;
+  for (int i = 0; i < n; i++) { mt += (double)(t[i] - t[0]); mv += v[i]; }
+  mt /= n; mv /= n;
+  double num = 0, den = 0;
+  for (int i = 0; i < n; i++) {
+    double dt = (double)(t[i] - t[0]) - mt;
+    num += dt * (v[i] - mv);
+    den += dt * dt;
+  }
+  return den > 0 ? (float)(num / den * 60000.0) : 0;
+}
+
+// =====================================================================
+//  Screen dimming
+// =====================================================================
+void setBacklight(int b) { ledcWrite(TFT_BL, b); }
+bool nightNow() { return dimMode == DIM_NIGHT || (dimMode == DIM_AUTO && ldrNight); }
+
+// Light sensor sampled every 200 ms and smoothed; hysteresis stops it flickering
+// at dusk. Brightness fades rather than jumps. A critical alarm forces full brightness.
+void updateBrightness() {
+  uint32_t now = millis();
+  if (now - lastLdrMs >= 200) {
+    lastLdrMs = now;
+    ldrAvg = ldrAvg * 0.9f + analogRead(LDR_PIN) * 0.1f;
+    if (!ldrNight && ldrAvg > LDR_NIGHT_ABOVE) ldrNight = true;
+    else if (ldrNight && ldrAvg < LDR_DAY_BELOW) ldrNight = false;
+  }
+  int target = nightNow() ? BRIGHT_NIGHT : BRIGHT_DAY;
+  if (worstLevel == 2) target = BRIGHT_DAY;
+  if (curBright != target && now - lastFadeMs >= 15) {
+    lastFadeMs = now;
+    int step = min(5, abs(target - curBright));
+    curBright += (target > curBright) ? step : -step;
+    setBacklight(curBright);
+  }
+}
+
+// =====================================================================
+//  Trans trend
+// =====================================================================
+// Adds a reading and refreshes the cached trend: a straight-line fit over the
+// last 90 s (needs at least 6 readings spanning 30 s).
+void addTransSample(float v) {
+  uint32_t now = millis();
+  trT[trHead] = now;
+  trV[trHead] = v;
+  trHead = (trHead + 1) % TR_N;
+  if (trCount < TR_N) trCount++;
+
+  uint32_t t[TR_N];
+  float vv[TR_N];
+  int n = 0;
+  for (int i = 0; i < trCount; i++) {
+    int k = (trHead - trCount + i + TR_N) % TR_N;     // oldest first
+    if (now - trT[k] <= 90000) { t[n] = trT[k]; vv[n] = trV[k]; n++; }
+  }
+  trendDir = 0;
+  minsToHot = -1;
+  if (n < 6 || t[n - 1] - t[0] < 30000) return;
+
+  float rate = slopePerMin(t, vv, n);
+  if (rate >= TREND_MIN_RATE) trendDir = 1;
+  else if (rate <= -TREND_MIN_RATE) trendDir = -1;
+
+  if (rate >= TREND_MIN_RATE && v < TRANS_CRIT_C) {
+    hotTarget = (v < TRANS_WARN_C) ? TRANS_WARN_C : TRANS_CRIT_C;
+    minsToHot = (hotTarget - v) / rate;
+  }
+}
+
+// =====================================================================
+//  Freeze frame (mode 02, frame 0)
+// =====================================================================
+bool ffQuery(const char *cmd, const char *hdr, int n, uint8_t *out) {
+  esp_task_wdt_reset();
+  if (elm.sendCommand_Blocking(cmd) != ELM_SUCCESS) return false;
+  return hexAfter(elm.payload, hdr, n, out);
+}
+
+void readFreezeFrame() {
+  ff = { false, "", -1, -999, -1, -1, -999 };
+  uint8_t b[2];
+  // PID 02 = the code that stored the freeze frame; 0000 means there isn't one
+  if (!ffQuery("020200", "420200", 2, b) || (b[0] | b[1]) == 0) return;
+  ff.dtc = decodeDtc(b[0], b[1]);
+  ff.valid = true;
+  if (ffQuery("020C00", "420C00", 2, b)) ff.rpm = ((b[0] << 8) | b[1]) / 4;
+  if (ffQuery("020500", "420500", 1, b)) ff.coolant = b[0] - 40;
+  if (ffQuery("020D00", "420D00", 1, b)) ff.speed = (int)roundf(b[0] * SPEED_CORRECTION);
+  if (ffQuery("020400", "420400", 1, b)) ff.load = (int)roundf(b[0] * 100 / 255.0f);
+  if (ffQuery("020700", "420700", 1, b)) ff.ltft = (b[0] - 128) * 100 / 128.0f;
+}
+
+String ffLine() {
+  String s = "";
+  if (ff.rpm >= 0)       s += String(ff.rpm) + " rpm  ";
+  if (ff.coolant > -999) s += String((int)roundf(cToDisplay(ff.coolant))) + " " + tempUnit() + "  ";
+  if (ff.speed >= 0)     s += String(ff.speed) + " km/h  ";
+  if (ff.load >= 0)      s += "load " + String(ff.load) + "%  ";
+  if (ff.ltft > -999)    s += "LTFT " + String(ff.ltft > 0 ? "+" : "") + String((int)roundf(ff.ltft)) + "%";
+  s.trim();
+  return s.length() ? s : String("(no details reported)");
+}
+
+// =====================================================================
+//  Battery check
+// =====================================================================
+// Resting voltage = two back-to-back engine-off readings under 13 V that agree
+// within 0.2 V (a running alternator reads well above 13 V). Captured once per
+// power-on. Charging voltage = latest reading after 30 s of the engine running.
+void updateBattery(float v) {
+  // Engine off = a fresh RPM reading under 100, or no ECU reply at all yet
+  // (before the K-line link is up). An old RPM value doesn't count.
+  bool engineOff = rd[P_RPM].valid ? rd[P_RPM].value < 100 : !ecuSeen;
+  if (keyOnV == NO_TEMP && engineOff && v < 13.0f) {
+    if (lastRestV != NO_TEMP && fabsf(v - lastRestV) <= 0.2f) keyOnV = min(v, lastRestV);
+    lastRestV = v;
+  } else {
+    lastRestV = NO_TEMP;
+  }
+  if (engineRunSince && millis() - engineRunSince > 30000) chargeV = v;
+}
+
+String battText(uint16_t &c) {
+  if (keyOnV == NO_TEMP) { c = C_DIM; return "not measured"; }
+  String v = String(keyOnV, 1) + " V ";
+  if (keyOnV >= BATT_OK_V)   { c = C_OK;   return v + "OK"; }
+  if (keyOnV >= BATT_WEAK_V) { c = C_WARN; return v + "LOW"; }
+  c = C_WARN;
+  return v + "WEAK";
+}
+
+// =====================================================================
+//  Supported-PID scan + INFO page
+// =====================================================================
+// Coolant, RPM and speed are always polled whatever the scan says: every OBD-II
+// truck has them, and the alarms, battery check and km count depend on them.
+bool onTruck(PidId id) {
+  if (id == P_COOLANT || id == P_RPM || id == P_SPEED) return true;
+  return !scanned || maskHasPid(pidMask, PID_CODE[id]);
+}
+
+void doScan() {
+  infoMsg = "Scanning the truck...";
+  if (page == PAGE_INFO) drawInfoPage(true);
+  const char *cmd[3] = { "0100", "0120", "0140" };
+  const char *hdr[3] = { "4100", "4120", "4140" };
+  uint32_t m[3] = { 0, 0, 0 };
+  bool ok = false;
+  for (int i = 0; i < 3; i++) {
+    if (i > 0 && !(m[i - 1] & 1)) break;      // last bit says whether the next block exists
+    uint8_t b[4];
+    esp_task_wdt_reset();
+    if (elm.sendCommand_Blocking(cmd[i]) != ELM_SUCCESS || !hexAfter(elm.payload, hdr[i], 4, b)) break;
+    m[i] = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+    ok = true;
+  }
+  if (ok) {
+    memcpy(pidMask, m, sizeof(m));
+    scanned = true;
+    prefs.putBytes("pidMask", pidMask, sizeof(pidMask));
+    infoMsg = "Scan done.";
+  } else {
+    infoMsg = "Scan failed. Key ON? Try again.";
+  }
+  if (page == PAGE_INFO) drawInfoPage(true);
+  else if (page == PAGE_MAIN || page == PAGE_FUEL) drawPage(true);
+}
+
+// "Missing: STFT B2, LTFT B2  MAF: no" style summary of the scan
+String scanSummary(int &have, int &total) {
+  have = total = 0;
+  String missing = "";
+  for (int i = 0; i < P_COUNT; i++) {
+    if (PID_CODE[i] == 0) continue;
+    total++;
+    if (maskHasPid(pidMask, PID_CODE[i])) have++;
+    else missing += (missing.length() ? ", " : "") + String(LABELS[i]);
+  }
+  String s = missing.length() ? "Missing: " + missing : String("All tile readings reported.");
+  s += String("  MAF: ") + (maskHasPid(pidMask, 0x10) ? "yes" : "no");
+  if (s.length() > 50) s = s.substring(0, 47) + "...";
+  return s;
+}
+
+void drawInfoPage(bool force) {
+  if (!force && millis() - lastInfoDraw < 1000) return;   // light sensor value changes constantly
+
+  uint16_t bc;
+  String batt = battText(bc);
+  String chg  = (chargeV == NO_TEMP) ? String("--") : String(chargeV, 1) + " V";
+  String scr  = (dimMode == DIM_DAY) ? String("DAY") : (dimMode == DIM_NIGHT) ? String("NIGHT")
+              : String("AUTO, ") + (ldrNight ? "night" : "day");
+  String ldr  = String((int)ldrAvg);
+  String spd  = "x" + String(SPEED_CORRECTION, 3);
+  int have = 0, total = 0;
+  String sum  = scanned ? scanSummary(have, total) : String("");
+  String rep  = scanned ? String(have) + " of " + String(total) : String("not scanned");
+
+  String sig = batt + "|" + chg + "|" + scr + "|" + ldr + "|" + rep + "|" + infoMsg;
+  if (!force && sig == shownInfoSig) return;
+  shownInfoSig = sig;
+  lastInfoDraw = millis();
+
+  int top = HEADER_H + 4, bottom = SCREEN_H - NAV_H - 4;
+  gfx->fillRect(0, top, SCREEN_W, bottom - top, C_BG);
+  maintRow(top + 4,   "BATTERY AT KEY-ON",   batt, bc);
+  maintRow(top + 24,  "CHARGING",            chg,  C_TEXT);
+  maintRow(top + 44,  "SCREEN",              scr,  C_TEXT);
+  maintRow(top + 64,  "LIGHT (0 = BRIGHT)",  ldr,  C_TEXT);
+  maintRow(top + 84,  "SPEED CORRECTION",    spd,  C_TEXT);
+  maintRow(top + 104, "TRUCK REPORTS",       rep,  C_TEXT);
+
+  int by = bottom - 36, bw = (SCREEN_W - 16) / 3;
+  gfx->setTextSize(1);
+  gfx->setCursor(8, by - 14);
+  gfx->setTextColor(C_DIM, C_BG);
+  gfx->print(infoMsg.length() ? infoMsg : (scanned ? sum : String("Battery: wait ~20 s at key-on before starting.")));
+
+  gfx->fillRoundRect(4, by, bw, 36, BUTTON_RADIUS, C_NAV);
+  drawCentered("SCREEN MODE", 4 + bw / 2, by + 9, 1, C_TEXT, C_NAV);
+  drawCentered(scr.startsWith("AUTO") ? String("AUTO") : scr, 4 + bw / 2, by + 21, 1, C_DIM, C_NAV);
+  gfx->fillRoundRect(8 + bw, by, bw, 36, BUTTON_RADIUS, C_NAV);
+  drawCentered("LED MODE", 8 + bw + bw / 2, by + 9, 1, C_TEXT, C_NAV);
+  drawCentered(LED_MODE_NAMES[ledMode], 8 + bw + bw / 2, by + 21, 1, C_DIM, C_NAV);
+  gfx->fillRoundRect(12 + 2 * bw, by, bw, 36, BUTTON_RADIUS, C_NAV_ON);
+  drawCentered("SCAN TRUCK", 12 + 2 * bw + bw / 2, by + 14, 1, C_TEXT, C_NAV_ON);
+}
+
+void infoTap(int x, int y) {
+  int by = SCREEN_H - NAV_H - 4 - 36;
+  if (y < by - BTN_TOUCH_PAD) return;
+  int b = constrain(x / (SCREEN_W / 3), 0, 2);
+  if (b == 0) {
+    dimMode = (DimMode)((dimMode + 1) % 3);       // AUTO -> DAY -> NIGHT
+    prefs.putUChar("dimMode", dimMode);
+    infoMsg = "";
+  } else if (b == 1) {
+    ledMode = (LedMode)((ledMode + 1) % 3);       // STATUS -> RAINBOW -> OFF
+    prefs.putUChar("ledMode", ledMode);
+    infoMsg = "Back light: " + String(LED_MODE_NAMES[ledMode]) + " (alarms still show)";
+  } else {
+    pending = PA_SCAN;
+    infoMsg = "Scan starting...";
+  }
+  drawInfoPage(true);
+}
+
+// =====================================================================
+//  Touch
+// =====================================================================
+bool readTouch(int &x, int &y) {
+  if (!(ts.tirqTouched() && ts.touched())) return false;
+  TS_Point p = ts.getPoint();
+  x = constrain(map(p.x, TOUCH_X_MIN, TOUCH_X_MAX, 0, SCREEN_W), 0, SCREEN_W - 1);
+  y = constrain(map(p.y, TOUCH_Y_MIN, TOUCH_Y_MAX, 0, SCREEN_H), 0, SCREEN_H - 1);
+  return true;
+}
+
+// True once per press. The touch chip reports "pressed" for as long as the finger
+// is down, so a press only counts if the screen was untouched for 60 ms before it.
+// Holding a finger on a button therefore can't fire it twice (arm + confirm).
+bool newPress(bool touchedNow, uint32_t now, uint32_t &lastSeen, bool &down) {
+  if (!touchedNow) {
+    if (down && now - lastSeen > 60) down = false;   // released (ignores brief dropouts)
+    return false;
+  }
+  lastSeen = now;
+  if (down) return false;                            // same press, still held
+  down = true;
+  return true;
+}
+
+// A CONFIRM tap must be a new press, at least CONFIRM_GAP_MS after arming
+bool confirmReady(uint32_t armedAtMs) { return millis() - armedAtMs >= CONFIRM_GAP_MS; }
+
+// Bigger tap targets at the bottom of the screen (fingers in a moving truck).
+// The tabs take taps from above their words too: on MAIN and FUEL nothing
+// else down there is tappable, so their zone reaches into the strip's labels;
+// on the other pages it starts just under the page buttons. Page buttons
+// likewise take taps BTN_TOUCH_PAD px above their top edge.
+int navTouchTop() {
+  return (page == PAGE_MAIN || page == PAGE_FUEL) ? SCREEN_H - NAV_H - 14   // 196: 44 px tall
+                                                  : SCREEN_H - NAV_H - 3;   // 207, below the buttons
+}
+
+void handleTouch() {
+  int x = 0, y = 0;
+  bool t = readTouch(x, y);
+  if (!newPress(t, millis(), lastTouchSeenMs, fingerDown)) return;
+
+  // Bottom nav
+  if (y >= navTouchTop()) {
+    Page np = (Page)constrain(x / (SCREEN_W / PAGE_COUNT), 0, PAGE_COUNT - 1);
+    if (np != page) {
+      page = np;
+      pollIndex = 0;
+      clearArmed = false;
+      armed = -1;
+      keypad = KP_NONE;
+      maintMsg = "";
+      infoMsg = "";
+      if (pending == PA_READ || pending == PA_CLEAR) pending = PA_NONE;   // left the page
+      fullRedraw();
+    }
+    return;
+  }
+
+  if (page == PAGE_MAINT) { maintTap(x, y); return; }
+  if (page == PAGE_INFO)  { infoTap(x, y);  return; }
+
+  // Codes page buttons
+  if (page == PAGE_CODES && y >= SCREEN_H - NAV_H - 40 - BTN_TOUCH_PAD) {
+    if (x < SCREEN_W / 2) {
+      clearArmed = false;
+      pending = PA_READ;
+    } else if (!clearArmed) {
+      clearArmed = true;
+      clearArmedAt = millis();
+      drawCodesPage();
+    } else if (confirmReady(clearArmedAt)) {
+      clearArmed = false;
+      pending = PA_CLEAR;
+    }
+  }
+}
+
+// =====================================================================
+//  Alarms
+// =====================================================================
+void updateAlarms() {
+  int lvl = max(alarmLevel(P_TRANS), max(alarmLevel(P_COOLANT), alarmLevel(P_VOLTS)));
+
+  if (lvl == 2) {
+    bool on = (millis() / 250) % 2;
+    setLed(on, false, false);
+    if (millis() - lastBeep > 2000) { beep(2600, 250); lastBeep = millis(); }
+  } else if (lvl == 1) {
+    setLed(true, true, false);  // amber-ish
+    if (worstLevel < 1) beep(2000, 150);  // single chirp when entering warning
+  } else {
+    if (ledMode == LED_RAINBOW) {
+      uint8_t r, g, b;
+      rainbowRGB(millis(), RAINBOW_CYCLE_MS, nightNow() ? RAINBOW_NIGHT : RAINBOW_DAY, r, g, b);
+      ledRGB(r, g, b);
+    } else if (ledMode == LED_OFF) {
+      setLed(false, false, false);
+    } else {
+      // green = ECU answering; off at night so it doesn't glare
+      setLed(false, conn == CS_RUNNING && ecuSeen && consecutiveFails < 6 && !nightNow(), false);
+    }
+  }
+  worstLevel = lvl;
+}
+
+// =====================================================================
+//  Startup animation
+// =====================================================================
+// BOOTANIM_CORE_BEGIN
+// ---------------------------------------------------------------------
+// Startup animation core. Plain C++ (no Arduino calls) so the Mac preview
+// tool (../tools/boot_preview.sh) compiles this exact block and renders it
+// to a GIF. Everything is drawn from maths each frame; no stored images.
+//
+// The emblem is three chrome rings modelled on the Toyota badge's layout
+// (a wide outer ellipse, a horizontal inner ellipse and a vertical one),
+// with proportions approximated by eye; no Toyota artwork file is used.
+// The "4RUNNER" letters are hand-made block shapes in a slanted style.
+// Personal use only: this is Alex's own truck display, not for sale or
+// distribution.
+//
+// Drawing works in horizontal strips ("bands") of BA_BAND_H rows: each band
+// is rendered into a small buffer and pushed to the screen, so the whole
+// animation borrows about 53 KB of RAM, freed again when it ends. Only the
+// region that changes in each phase is redrawn.
+// ---------------------------------------------------------------------
+namespace bootanim {
+
+// Timeline, seconds
+static const float T_SPIN   = 1.55f;  // emblem spins in and settles
+static const float T_WORD0  = 1.45f;  // wordmark wipe starts
+static const float T_WORD1  = 2.15f;  // wordmark fully shown
+static const float T_SWEEP0 = 2.25f;  // shine sweeps across everything
+static const float T_SWEEP1 = 2.95f;
+static const float T_END    = 3.30f;  // hold, then the normal splash
+
+// Screen layout (320x240 landscape)
+static const float EMB_CX = 160.0f, EMB_CY = 84.0f, EMB_SCALE = 94.0f; // px per unit
+static const int EMB_X0 = 36, EMB_Y0 = 6, EMB_X1 = 284, EMB_Y1 = 162;    // redraw rect [x0,x1)
+static const int TXT_X0 = 6, TXT_Y0 = 166, TXT_X1 = 314, TXT_Y1 = 226;
+static const int BA_BAND_H = 16;
+static const int BA_BUF_W = 308;      // widest rect
+
+// ---- small maths helpers -------------------------------------------
+struct V3 { float x, y, z; };
+static inline V3 v3(float x, float y, float z) { V3 r = {x, y, z}; return r; }
+static inline V3 sub(V3 a, V3 b) { return v3(a.x - b.x, a.y - b.y, a.z - b.z); }
+static inline float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static inline V3 cross(V3 a, V3 b) { return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
+static inline V3 norm(V3 a) { float l = sqrtf(dot(a, a)); if (l < 1e-6f) l = 1e-6f; return v3(a.x / l, a.y / l, a.z / l); }
+static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
+static inline float easeOutCubic(float t) { t = clampf(t, 0, 1); float u = 1 - t; return 1 - u * u * u; }
+static inline float smooth(float t) { t = clampf(t, 0, 1); return t * t * (3 - 2 * t); }
+static inline uint16_t rgb565(float r, float g, float b) {
+  int R = (int)clampf(r, 0, 255), G = (int)clampf(g, 0, 255), B = (int)clampf(b, 0, 255);
+  return (uint16_t)(((R & 0xF8) << 8) | ((G & 0xFC) << 3) | (B >> 3));
+}
+static inline void unpack(uint16_t c, float &r, float &g, float &b) {
+  r = (float)((c >> 8) & 0xF8); g = (float)((c >> 3) & 0xFC); b = (float)((c << 3) & 0xF8);
+}
+
+// ---- emblem model ----------------------------------------------------
+// Each ring is the band between two ellipses with different sizes and
+// centres (outer edge and inner edge), so its stroke is thick at the sides
+// and thin at the top, like a pen-drawn badge. Units: the outer ring's
+// half-width is 1, y is up. Proportions measured by eye from photos.
+struct Ell { float cx, cy, a, b; };
+struct Ring { Ell out, in; };
+static const Ring RINGS[3] = {
+  { { 0.000f,  0.000f, 1.000f, 0.735f }, { 0.000f,  0.008f, 0.825f, 0.600f } },  // outer ring
+  { { 0.000f,  0.390f, 0.735f, 0.270f }, { 0.000f,  0.435f, 0.555f, 0.172f } },  // horizontal ring: its top runs into the outer ring
+  { { 0.000f, -0.008f, 0.228f, 0.636f }, { 0.000f, -0.010f, 0.088f, 0.505f } },  // vertical ring
+};
+static const int   RING_SEG = 64;       // points around each ring
+static const int   PROF_N   = 4;        // strips across the rounded face
+static const float TUBE_H   = 0.42f;    // face height as a fraction of local stroke width
+static const float DEPTH    = 0.060f;   // thickness behind the face
+static const float CAM_D    = 5.0f;     // camera distance (perspective strength)
+
+// Per ring point: front face profile (PROF_N+1 points, outer edge to inner
+// edge) and the two back corners, all projected and shaded. Walls reuse the
+// edge positions with their own colours.
+struct Vtx { float x, y, z; uint16_t c; };
+static const int VTX_PER = PROF_N + 3;
+struct WallCol { uint16_t of, ob, inf, inb; };   // outer wall front/back, inner wall front/back
+static const int NVTX = 3 * RING_SEG * VTX_PER;
+
+// Chrome look: reflect the view ray off the surface and look up a simple
+// studio "sky above, dark ground below" environment, plus a highlight.
+static uint16_t chrome(V3 n, V3 toCam, float dim) {
+  float dn = dot(n, toCam);
+  V3 r = v3(2 * dn * n.x - toCam.x, 2 * dn * n.y - toCam.y, 2 * dn * n.z - toCam.z);
+  float R, G, B;
+  if (r.y >= 0.08f) {             // sky: white near the horizon, cool grey overhead
+    float k = powf(clampf((r.y - 0.08f) / 0.92f, 0, 1), 0.7f);
+    R = lerpf(252, 150, k); G = lerpf(253, 160, k); B = lerpf(255, 182, k);
+  } else if (r.y >= -0.10f) {     // dark horizon band
+    float k = (r.y + 0.10f) / 0.18f;
+    R = lerpf(40, 252, k * k); G = lerpf(44, 253, k * k); B = lerpf(52, 255, k * k);
+  } else {                        // ground: dark, lifting to grey
+    float k = powf(clampf((-r.y - 0.10f) / 0.9f, 0, 1), 0.8f);
+    R = lerpf(40, 168, k); G = lerpf(44, 170, k); B = lerpf(52, 178, k);
+  }
+  V3 L = norm(v3(-0.45f, 0.70f, 0.55f));
+  float s = clampf(dot(r, L), 0, 1);
+  s = s * s; s = s * s; s = s * s; s = s * s; s = s * s;   // ^32
+  float sp = 255 * s;
+  return rgb565((R + sp) * dim, (G + sp) * dim, (B + sp) * dim);
+}
+
+struct Pose { float cy, sy, cx, sx, scale; };
+
+static V3 rot(const Pose &p, V3 v) {
+  float x = v.x * p.cy + v.z * p.sy;          // spin around the vertical axis
+  float z = -v.x * p.sy + v.z * p.cy;
+  float y = v.y * p.cx - z * p.sx;            // slight forward tilt
+  z = v.y * p.sx + z * p.cx;
+  return v3(x, y, z);
+}
+
+// Emblem pose over time: one full turn, slowing to a stop face-on, while
+// growing to full size and levelling out.
+static Pose poseAt(float t) {
+  float k = easeOutCubic(t / T_SPIN);
+  float ang = (1.0f - k) * 2.0f * 3.14159265f;
+  float tilt = (1.0f - k) * 0.45f;
+  Pose p;
+  p.cy = cosf(ang); p.sy = sinf(ang);
+  p.cx = cosf(tilt); p.sx = sinf(tilt);
+  p.scale = lerpf(0.35f, 1.0f, easeOutCubic(t / (T_SPIN * 0.8f)));
+  return p;
+}
+
+static void project(const Pose &p, V3 m, V3 n, float dim, Vtx &v, uint16_t *cOnly) {
+  V3 P = rot(p, m);
+  P = v3(P.x * p.scale, P.y * p.scale, P.z * p.scale);
+  V3 N = rot(p, n);
+  V3 toCam = norm(sub(v3(0, 0, CAM_D), P));
+  uint16_t c = chrome(N, toCam, dim);
+  if (cOnly) { *cOnly = c; return; }
+  float f = CAM_D / (CAM_D - P.z);
+  v.x = EMB_CX + P.x * EMB_SCALE * f;
+  v.y = EMB_CY - P.y * EMB_SCALE * f;
+  v.z = P.z;
+  v.c = c;
+}
+
+// Transform, project and shade every ring point for time t.
+static void buildEmblem(float t, Vtx *vt, WallCol *wc) {
+  Pose p = poseAt(t);
+  for (int r = 0; r < 3; r++) {
+    const Ring &R = RINGS[r];
+    for (int i = 0; i < RING_SEG; i++) {
+      float th = 6.2831853f * (float)i / RING_SEG;
+      float c = cosf(th), s = sinf(th);
+      V3 eo = v3(R.out.cx + R.out.a * c, R.out.cy + R.out.b * s, 0);
+      V3 ei = v3(R.in.cx + R.in.a * c, R.in.cy + R.in.b * s, 0);
+      V3 to = v3(-R.out.a * s, R.out.b * c, 0), ti = v3(-R.in.a * s, R.in.b * c, 0);  // tangents
+      V3 across = sub(ei, eo);
+      float h = TUBE_H * sqrtf(dot(across, across));
+      Vtx *row = vt + (r * RING_SEG + i) * VTX_PER;
+      for (int j = 0; j <= PROF_N; j++) {
+        float u = (float)j / PROF_N;
+        V3 m = v3(lerpf(eo.x, ei.x, u), lerpf(eo.y, ei.y, u), h * sinf(3.14159265f * u));
+        V3 dth = v3(lerpf(to.x, ti.x, u), lerpf(to.y, ti.y, u), 0);
+        V3 du = v3(across.x, across.y, h * 3.14159265f * cosf(3.14159265f * u));
+        project(p, m, norm(cross(dth, du)), 1.0f, row[j], 0);
+      }
+      V3 bo = v3(eo.x, eo.y, -DEPTH), bi = v3(ei.x, ei.y, -DEPTH);
+      project(p, bo, v3(0, 0, -1), 0.55f, row[PROF_N + 1], 0);
+      project(p, bi, v3(0, 0, -1), 0.55f, row[PROF_N + 2], 0);
+      V3 no = norm(cross(to, v3(0, 0, 1))), ni = norm(cross(v3(0, 0, 1), ti));
+      WallCol &w = wc[r * RING_SEG + i];
+      Vtx dummy;
+      project(p, eo, no, 0.8f, dummy, &w.of);  project(p, bo, no, 0.8f, dummy, &w.ob);
+      project(p, ei, ni, 0.8f, dummy, &w.inf); project(p, bi, ni, 0.8f, dummy, &w.inb);
+    }
+  }
+}
+
+// Fill a convex quad into the band with smooth (Gouraud) colour and a
+// depth test, so crossing rings fuse cleanly whatever order they're drawn in.
+// Pixel-centre rule, so neighbouring quads meet without gaps.
+static void fillQuad(uint16_t *buf, int16_t *zb, int bx, int by, int bw, int bh,
+                     const Vtx &a, const Vtx &b, const Vtx &c, const Vtx &d,
+                     uint16_t ca, uint16_t cb, uint16_t cc, uint16_t cd) {
+  const Vtx *v[4] = { &a, &b, &c, &d };
+  float col[4][3];
+  uint16_t cs[4] = { ca, cb, cc, cd };
+  float ymin = a.y, ymax = a.y;
+  for (int i = 0; i < 4; i++) {
+    if (v[i]->y < ymin) ymin = v[i]->y;
+    if (v[i]->y > ymax) ymax = v[i]->y;
+  }
+  int y0 = (int)ceilf(ymin - 0.5f), y1 = (int)floorf(ymax - 0.5f);
+  if (y0 < by) y0 = by;
+  if (y1 > by + bh - 1) y1 = by + bh - 1;
+  if (y0 > y1) return;
+  for (int i = 0; i < 4; i++) unpack(cs[i], col[i][0], col[i][1], col[i][2]);
+  for (int y = y0; y <= y1; y++) {
+    float sy = y + 0.5f, xl = 1e9f, xr = -1e9f, L[4] = {0}, Rr[4] = {0};   // z, r, g, b
+    for (int i = 0; i < 4; i++) {
+      const Vtx *p = v[i], *q = v[(i + 1) & 3];
+      if ((p->y <= sy && q->y > sy) || (q->y <= sy && p->y > sy)) {
+        float k = (sy - p->y) / (q->y - p->y);
+        float x = p->x + k * (q->x - p->x);
+        float e[4] = { p->z + k * (q->z - p->z),
+                       col[i][0] + k * (col[(i + 1) & 3][0] - col[i][0]),
+                       col[i][1] + k * (col[(i + 1) & 3][1] - col[i][1]),
+                       col[i][2] + k * (col[(i + 1) & 3][2] - col[i][2]) };
+        if (x < xl) { xl = x; for (int m = 0; m < 4; m++) L[m] = e[m]; }
+        if (x > xr) { xr = x; for (int m = 0; m < 4; m++) Rr[m] = e[m]; }
+      }
+    }
+    if (xl > xr) continue;
+    int x0 = (int)ceilf(xl - 0.5f), x1 = (int)ceilf(xr - 0.5f);
+    if (x0 < bx) x0 = bx;
+    if (x1 > bx + bw) x1 = bx + bw;
+    float span = xr - xl > 1e-3f ? xr - xl : 1e-3f;
+    int off = (y - by) * bw - bx;
+    for (int x = x0; x < x1; x++) {
+      float k = clampf((x + 0.5f - xl) / span, 0, 1);
+      int z = (int)((L[0] + k * (Rr[0] - L[0])) * 8000.0f);
+      if (z <= zb[off + x]) continue;
+      zb[off + x] = (int16_t)z;
+      buf[off + x] = rgb565(L[1] + k * (Rr[1] - L[1]), L[2] + k * (Rr[2] - L[2]), L[3] + k * (Rr[3] - L[3]));
+    }
+  }
+}
+
+static void drawEmblem(uint16_t *buf, int16_t *zb, int bx, int by, int bw, int bh,
+                       const Vtx *vt, const WallCol *wc) {
+  for (int i = 0; i < bw * bh; i++) zb[i] = -32768;
+  for (int r = 0; r < 3; r++) {
+    for (int i = 0; i < RING_SEG; i++) {
+      int i2 = (i + 1) % RING_SEG;
+      const Vtx *A = vt + (r * RING_SEG + i) * VTX_PER, *B = vt + (r * RING_SEG + i2) * VTX_PER;
+      const WallCol &wa = wc[r * RING_SEG + i], &wb = wc[r * RING_SEG + i2];
+      // quick reject: whole segment above or below this band
+      float ymin = 1e9f, ymax = -1e9f;
+      for (int j = 0; j < VTX_PER; j++) {
+        if (A[j].y < ymin) ymin = A[j].y; if (A[j].y > ymax) ymax = A[j].y;
+        if (B[j].y < ymin) ymin = B[j].y; if (B[j].y > ymax) ymax = B[j].y;
+      }
+      if (ymax < by || ymin > by + bh) continue;
+      for (int j = 0; j < PROF_N; j++)
+        fillQuad(buf, zb, bx, by, bw, bh, A[j], B[j], B[j + 1], A[j + 1], A[j].c, B[j].c, B[j + 1].c, A[j + 1].c);
+      const Vtx &aob = A[PROF_N + 1], &aib = A[PROF_N + 2], &bob = B[PROF_N + 1], &bib = B[PROF_N + 2];
+      fillQuad(buf, zb, bx, by, bw, bh, A[0], B[0], bob, aob, wa.of, wb.of, wb.ob, wa.ob);                       // outer wall
+      fillQuad(buf, zb, bx, by, bw, bh, A[PROF_N], B[PROF_N], bib, aib, wa.inf, wb.inf, wb.inb, wa.inb);         // inner wall
+      fillQuad(buf, zb, bx, by, bw, bh, aob, bob, bib, aib, aob.c, bob.c, bib.c, aib.c);                         // back
+    }
+  }
+}
+
+// ---- wordmark --------------------------------------------------------
+// Letters on a 0..10 grid (y up), drawn with the even-odd rule so inner
+// contours become holes. Format: number of contours, then for each contour
+// its point count followed by x,y pairs.
+static const float GLYPH_4[] = { 2,
+  11, 6.2f,0, 9.2f,0, 9.2f,2.2f, 10.6f,2.2f, 10.6f,5.0f, 9.2f,5.0f, 9.2f,10, 5.6f,10, 0,5.0f, 0,2.2f, 6.2f,2.2f,
+  3,  6.2f,5.0f, 6.2f,7.3f, 3.9f,5.0f };
+static const float GLYPH_R[] = { 2,
+  11, 0,0, 3.1f,0, 3.1f,3.5f, 5.0f,3.5f, 7.0f,0, 10.6f,0, 8.0f,4.3f, 10.2f,5.9f, 10.2f,8.3f, 8.5f,10, 0,10,
+  4,  3.1f,5.7f, 7.0f,5.7f, 7.0f,7.7f, 3.1f,7.7f };
+static const float GLYPH_U[] = { 1,
+  9, 0,7.4f, 3.0f,7.4f, 3.0f,2.8f, 6.4f,2.8f, 6.4f,7.4f, 9.4f,7.4f, 9.4f,0, 1.9f,0, 0,1.9f };
+static const float GLYPH_N[] = { 1,
+  9, 0,0, 3.0f,0, 3.0f,4.6f, 6.4f,4.6f, 6.4f,0, 9.4f,0, 9.4f,5.5f, 7.5f,7.4f, 0,7.4f };
+static const float GLYPH_E[] = { 1,
+  12, 1.9f,0, 9.8f,0, 9.8f,2.5f, 3.1f,2.5f, 3.1f,3.9f, 8.2f,3.9f, 8.2f,6.1f, 3.1f,6.1f, 3.1f,7.5f, 9.8f,7.5f, 9.8f,10, 0,10 };
+static const float *const WORD[7] = { GLYPH_4, GLYPH_R, GLYPH_U, GLYPH_N, GLYPH_N, GLYPH_E, GLYPH_R };
+static const float ADV[7] = { 11.4f, 11.2f, 10.2f, 10.2f, 10.2f, 10.6f, 10.6f };
+static const float WORD_SHEAR = 0.36f;   // forward slant
+static const float WORD_S = 3.55f;       // px per grid unit
+static const float WORD_BASE = 213.0f;   // baseline y in px
+static float wordLeft() {
+  float w = 0;
+  for (int i = 0; i < 7; i++) w += ADV[i];
+  w = w - 0.8f + 10 * WORD_SHEAR;
+  return 160.0f - 0.5f * w * WORD_S;
+}
+
+// Coverage (0..255) of the wordmark over the band, 4 sub-rows per pixel with
+// exact horizontal coverage, so letter edges are smooth.
+static void wordCoverage(uint8_t *cov, int bx, int by, int bw, int bh, float ox, float oy) {
+  for (int i = 0; i < bw * bh; i++) cov[i] = 0;
+  float penX = wordLeft() + ox;
+  for (int g = 0; g < 7; g++) {
+    const float *gd = WORD[g];
+    for (int y = by; y < by + bh; y++) {
+      if (y < WORD_BASE + oy - 10.5f * WORD_S || y > WORD_BASE + oy + 1) continue;
+      for (int sub = 0; sub < 4; sub++) {
+        float sy = y + 0.125f + 0.25f * sub;
+        float gy = (WORD_BASE + oy - sy) / WORD_S;       // grid y at this sub-row
+        float xs[24]; int nx = 0;
+        int nc = (int)gd[0], k = 1;
+        for (int c = 0; c < nc; c++) {
+          int np = (int)gd[k++];
+          for (int i = 0; i < np; i++) {
+            float ax = gd[k + 2 * i], ay = gd[k + 2 * i + 1];
+            int j = (i + 1) % np;
+            float cx = gd[k + 2 * j], cy = gd[k + 2 * j + 1];
+            if (((ay <= gy && cy > gy) || (cy <= gy && ay > gy)) && nx < 24) {
+              xs[nx++] = ax + (gy - ay) * (cx - ax) / (cy - ay);
+            }
+          }
+          k += 2 * np;
+        }
+        for (int i = 1; i < nx; i++) { float v = xs[i]; int j = i - 1; while (j >= 0 && xs[j] > v) { xs[j + 1] = xs[j]; j--; } xs[j + 1] = v; }
+        for (int i = 0; i + 1 < nx; i += 2) {
+          float xa = penX + (xs[i] + gy * WORD_SHEAR) * WORD_S;
+          float xb = penX + (xs[i + 1] + gy * WORD_SHEAR) * WORD_S;
+          int pa = (int)floorf(xa), pb = (int)floorf(xb);
+          uint8_t *row = cov + (y - by) * bw - bx;
+          for (int px = pa; px <= pb; px++) {
+            if (px < bx || px >= bx + bw) continue;
+            float l = (float)px > xa ? (float)px : xa;
+            float r = (float)(px + 1) < xb ? (float)(px + 1) : xb;
+            if (r <= l) continue;
+            int v = row[px] + (int)(63.75f * (r - l) + 0.5f);
+            row[px] = (uint8_t)(v > 255 ? 255 : v);
+          }
+        }
+      }
+    }
+    penX += ADV[g] * WORD_S;
+  }
+}
+
+static inline uint16_t blend(uint16_t dst, float r, float g, float b, float a) {
+  float dr, dg, db; unpack(dst, dr, dg, db);
+  return rgb565(lerpf(dr, r, a), lerpf(dg, g, a), lerpf(db, b, a));
+}
+
+// Chrome colour of the wordmark at screen row y, for letters whose top is at `top`
+static void wordChrome(int y, float top, float &R, float &G, float &B) {
+  float v = clampf((y + 0.5f - top) / (10 * WORD_S), 0, 1);   // 0 = letter top, 1 = baseline
+  // chrome bands: bright top, dark "horizon" just below the middle, light bottom
+  if (v < 0.48f)      { float k = v / 0.48f;           R = lerpf(250, 168, k); G = lerpf(252, 176, k); B = lerpf(255, 192, k); }
+  else if (v < 0.56f) { float k = (v - 0.48f) / 0.08f; R = lerpf(168, 58, k);  G = lerpf(176, 64, k);  B = lerpf(192, 80, k); }
+  else                { float k = (v - 0.56f) / 0.44f; R = lerpf(58, 205, k);  G = lerpf(64, 210, k);  B = lerpf(80, 222, k); }
+}
+
+// Draw one band of the screen at time t.
+static void renderBand(uint16_t *buf, int16_t *zb, uint8_t *cov, uint8_t *shd, int bx, int by, int bw, int bh,
+                       float t, const Vtx *vt, const WallCol *wc) {
+  for (int i = 0; i < bw * bh; i++) buf[i] = 0;
+  if (by < EMB_Y1 && by + bh > EMB_Y0) {
+    if (vt) drawEmblem(buf, zb, bx, by, bw, bh, vt, wc);
+  }
+  if (t >= T_WORD0 && by < TXT_Y1 && by + bh > TXT_Y0) {
+    wordCoverage(shd, bx, by, bw, bh, 2.0f, 2.5f);
+    wordCoverage(cov, bx, by, bw, bh, 0, 0);
+    float wipe = lerpf((float)TXT_X0 - 30, (float)TXT_X1 + 40, smooth((t - T_WORD0) / (T_WORD1 - T_WORD0)));
+    float top = WORD_BASE - 10 * WORD_S;
+    for (int y = by; y < by + bh; y++) {
+      float R, G, B;
+      wordChrome(y, top, R, G, B);
+      for (int x = bx; x < bx + bw; x++) {
+        int i = (y - by) * bw + (x - bx);
+        float rx = x + (y - top) * WORD_SHEAR;                      // follow the slant
+        float show = clampf((wipe - rx) / 12.0f, 0, 1);
+        if (show <= 0) continue;
+        if (shd[i]) buf[i] = blend(buf[i], 8, 10, 14, show * shd[i] / 255.0f);
+        if (cov[i]) {
+          float glow = clampf(1.0f - fabsf(wipe - 6 - rx) / 14.0f, 0, 1);
+          float a = show * cov[i] / 255.0f;
+          buf[i] = blend(buf[i], lerpf(R, 255, glow), lerpf(G, 255, glow), lerpf(B, 255, glow), a);
+        }
+      }
+    }
+  }
+  if (t > T_SWEEP0 && t < T_SWEEP1) {
+    float pos = lerpf(-90.0f, 420.0f, (t - T_SWEEP0) / (T_SWEEP1 - T_SWEEP0));
+    for (int y = by; y < by + bh; y++) {
+      for (int x = bx; x < bx + bw; x++) {
+        uint16_t &px = buf[(y - by) * bw + (x - bx)];
+        if (!px) continue;
+        float d = (x + 0.5f * (y - 120)) - pos;
+        if (d < -26 || d > 26) continue;
+        float k = 1.0f - d * d / (26.0f * 26.0f);
+        px = blend(px, 255, 255, 255, 0.8f * k * k);
+      }
+    }
+  }
+}
+
+// Run the whole animation. now() returns seconds since start, push() sends
+// a block of pixels to the screen, tick() runs once per frame (watchdog on
+// the board, frame capture on the Mac). Returns frames drawn, or -1 if
+// there wasn't enough memory (then nothing was drawn).
+typedef float (*NowFn)();
+typedef void  (*PushFn)(int x, int y, uint16_t *pix, int w, int h);
+typedef void  (*TickFn)();
+
+static int run(NowFn now, PushFn push, TickFn tick) {
+  uint16_t *buf = (uint16_t *)malloc(sizeof(uint16_t) * BA_BUF_W * BA_BAND_H);
+  uint8_t  *cov = (uint8_t *)malloc(BA_BUF_W * BA_BAND_H);
+  uint8_t  *shd = (uint8_t *)malloc(BA_BUF_W * BA_BAND_H);
+  int16_t  *zb  = (int16_t *)malloc(sizeof(int16_t) * BA_BUF_W * BA_BAND_H);
+  Vtx      *vt  = (Vtx *)malloc(sizeof(Vtx) * NVTX);
+  WallCol  *wc  = (WallCol *)malloc(sizeof(WallCol) * 3 * RING_SEG);
+  if (!buf || !cov || !shd || !zb || !vt || !wc) {
+    free(buf); free(cov); free(shd); free(zb); free(vt); free(wc);
+    return -1;
+  }
+
+  bool embFinal = false, wordFinal = false, sweepClean = false;
+  int frames = 0;
+  for (;;) {
+    float t = now();
+    bool last = t >= T_END;
+    if (last) t = T_END;
+    bool doEmb  = !embFinal || (t > T_SWEEP0 && !sweepClean) || last;
+    bool doWord = (t >= T_WORD0 && !wordFinal) || (t > T_SWEEP0 && !sweepClean) || last;
+    if (doEmb || doWord) {
+      if (doEmb) buildEmblem(t, vt, wc);
+      if (doEmb) {
+        for (int y = EMB_Y0; y < EMB_Y1; y += BA_BAND_H) {
+          int h = (EMB_Y1 - y) < BA_BAND_H ? (EMB_Y1 - y) : BA_BAND_H;
+          renderBand(buf, zb, cov, shd, EMB_X0, y, EMB_X1 - EMB_X0, h, t, vt, wc);
+          push(EMB_X0, y, buf, EMB_X1 - EMB_X0, h);
+        }
+      }
+      if (doWord) {
+        for (int y = TXT_Y0; y < TXT_Y1; y += BA_BAND_H) {
+          int h = (TXT_Y1 - y) < BA_BAND_H ? (TXT_Y1 - y) : BA_BAND_H;
+          renderBand(buf, zb, cov, shd, TXT_X0, y, TXT_X1 - TXT_X0, h, t, 0, 0);
+          push(TXT_X0, y, buf, TXT_X1 - TXT_X0, h);
+        }
+      }
+      if (t >= T_SPIN) embFinal = true;
+      if (t >= T_WORD1) wordFinal = true;
+      if (t >= T_SWEEP1) sweepClean = true;
+      frames++;
+    }
+    tick();
+    if (last) break;
+  }
+  free(buf); free(cov); free(shd); free(zb); free(vt); free(wc);
+  return frames;
+}
+
+// The finished wordmark (no wipe or shine) with its baseline moved by oy px, drawn
+// in bands over rows y0..y1. Used as the title on the connection screens.
+// Returns false (draws nothing) if there isn't enough memory.
+typedef void (*PushFn2)(int x, int y, uint16_t *pix, int w, int h);
+static bool drawWordmark(float oy, int y0, int y1, PushFn2 push, uint16_t bg) {
+  const int bx = TXT_X0, bw = TXT_X1 - TXT_X0;
+  uint16_t *buf = (uint16_t *)malloc(sizeof(uint16_t) * bw * BA_BAND_H);
+  uint8_t  *cov = (uint8_t *)malloc(bw * BA_BAND_H);
+  uint8_t  *shd = (uint8_t *)malloc(bw * BA_BAND_H);
+  if (!buf || !cov || !shd) { free(buf); free(cov); free(shd); return false; }
+  float top = WORD_BASE + oy - 10 * WORD_S;
+  for (int by = y0; by < y1; by += BA_BAND_H) {
+    int bh = (y1 - by) < BA_BAND_H ? (y1 - by) : BA_BAND_H;
+    for (int i = 0; i < bw * bh; i++) buf[i] = bg;
+    wordCoverage(shd, bx, by, bw, bh, 2.0f, 2.5f + oy);
+    wordCoverage(cov, bx, by, bw, bh, 0, oy);
+    for (int y = by; y < by + bh; y++) {
+      float R, G, B;
+      wordChrome(y, top, R, G, B);
+      for (int x = bx; x < bx + bw; x++) {
+        int i = (y - by) * bw + (x - bx);
+        if (shd[i]) buf[i] = blend(buf[i], 8, 10, 14, shd[i] / 255.0f);
+        if (cov[i]) buf[i] = blend(buf[i], R, G, B, cov[i] / 255.0f);
+      }
+    }
+    push(bx, by, buf, bw, bh);
+  }
+  free(buf); free(cov); free(shd);
+  return true;
+}
+
+}  // namespace bootanim
+// BOOTANIM_CORE_END
+
+// Board side of the startup animation: time source, pixel push, watchdog.
+static uint32_t bootAnimStartMs = 0;
+static float bootAnimNow() { return (millis() - bootAnimStartMs) / 1000.0f; }
+static void bootAnimPush(int x, int y, uint16_t *pix, int w, int h) { gfx->draw16bitRGBBitmap(x, y, pix, w, h); }
+static void bootAnimTick() { esp_task_wdt_reset(); }
+
+// Chrome wordmark as the connection screens' title: letters from y ~24 to the
+// baseline at ~59 (the animation draws it with its baseline at 213).
+bool drawTitleWordmark() {
+  return bootanim::drawWordmark(-153.5f, 20, 66, bootAnimPush, C_BG);
+}
+
+void bootAnimation() {
+  gfx->fillScreen(0x0000);   // the animation draws on pure black; C_BG would leave boxes around it
+  bootAnimStartMs = millis();
+  int frames = bootanim::run(bootAnimNow, bootAnimPush, bootAnimTick);
+  uint32_t ms = millis() - bootAnimStartMs;
+  if (frames < 0) Serial.println("Boot animation skipped: not enough free memory");
+  else Serial.printf("Boot animation: %d frames in %lu ms (%.1f fps)\n", frames, (unsigned long)ms,
+                     ms ? frames * 1000.0f / ms : 0.0f);
+}
+
+// =====================================================================
+//  Setup / loop
+// =====================================================================
+void setup() {
+  Serial.begin(115200);
+
+  ledcAttach(LED_R, 5000, 8);   // PWM for any colour (rainbow mode)
+  ledcAttach(LED_G, 5000, 8);
+  ledcAttach(LED_B, 5000, 8);
+  setLed(false, false, true);
+
+  // Backlight on PWM so it can dim. Light sensor at max sensitivity: the first
+  // analogRead makes the pin an analog channel; only then does the core accept
+  // the attenuation setting (setting it first is silently ignored in core 3.x).
+  ledcAttach(TFT_BL, 5000, 8);
+  setBacklight(curBright);
+  analogRead(LDR_PIN);
+  analogSetPinAttenuation(LDR_PIN, ADC_0db);
+  ldrAvg = analogRead(LDR_PIN);
+  if (!gfx->begin()) Serial.println("Display init failed");
+#if BOARD_TWO_USB
+  // Two-USB board's screen: re-send gamma curve 1 after a switch to curve 2. The
+  // init already selects curve 1; the switch re-latches it (CYD community fix).
+  bus->beginWrite(); bus->writeC8D8(0x26, 2); bus->endWrite();
+  delay(120);
+  bus->beginWrite(); bus->writeC8D8(0x26, 1); bus->endWrite();
+#endif
+  gfx->fillScreen(C_BG);
+
+  touchSPI.begin(TOUCH_CLK, TOUCH_MISO, TOUCH_MOSI, TOUCH_CS);
+  ts.begin(touchSPI);
+  ts.setRotation(DISPLAY_ROTATION);
+
+  // Start Bluetooth Classic as master (we connect to the adapter)
+  SerialBT.begin("4Runner-Dash", true);
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  SerialBT.setPin(OBD_BT_PIN, strlen(OBD_BT_PIN));
+#else
+  SerialBT.setPin(OBD_BT_PIN);
+#endif
+
+  // Freeze protection: if loop() stops for WATCHDOG_S, the ESP32 restarts itself.
+  // CPU0 idle-task watching stays on, as in the core's default config.
+  esp_task_wdt_config_t wdt = { .timeout_ms = WATCHDOG_S * 1000, .idle_core_mask = 1, .trigger_panic = true };
+  esp_task_wdt_reconfigure(&wdt);
+  esp_task_wdt_add(NULL);
+
+  esp_reset_reason_t why = esp_reset_reason();
+  recoveredFromFreeze = (why == ESP_RST_TASK_WDT || why == ESP_RST_INT_WDT ||
+                         why == ESP_RST_WDT || why == ESP_RST_PANIC);
+
+  loadMaint();
+  resetReadings();
+  if (recoveredFromFreeze) {
+    Serial.printf("Restarted after a fault (reset reason %d)\n", (int)why);
+    splash("Restarted after a freeze", "Readings since then are fresh. Trip max was reset.");
+    delay(3000);
+  } else {
+    if (BOOT_ANIMATION) bootAnimation();   // skipped after a freeze restart
+    splash("Starting...", "");
+  }
+}
+
+// Bench test over the USB cable: send "rainbow" (115200 baud) to play one
+// rainbow cycle on the back light, whatever the LED mode or connection state.
+// Only the USB serial port listens; nothing reaches the truck.
+void serialCommands() {
+  static String line = "";
+  while (Serial.available()) {
+    char ch = Serial.read();
+    if (ch != '\n' && ch != '\r') { if (line.length() < 32) line += ch; continue; }
+    line.trim();
+    if (line.equalsIgnoreCase("rainbow")) {
+      Serial.println("LED: one rainbow cycle");
+      uint32_t t0 = millis();
+      while (millis() - t0 < RAINBOW_CYCLE_MS) {
+        uint8_t r, g, b;
+        rainbowRGB(millis() - t0, RAINBOW_CYCLE_MS, RAINBOW_DAY, r, g, b);
+        ledRGB(r, g, b);
+        esp_task_wdt_reset();
+        delay(20);
+      }
+      setLed(false, false, conn != CS_RUNNING);   // back to normal; updateAlarms takes over when connected
+    }
+    line = "";
+  }
+}
+
+void loop() {
+  esp_task_wdt_reset();
+  serialCommands();
+  updateBrightness();
+
+  switch (conn) {
+    case CS_BT_CONNECTING:
+      if (pickUntilMs) {                       // pick list up: wait for a tap
+        if ((int32_t)(pickUntilMs - millis()) > 0) { pickStep(); return; }
+        pickUntilMs = 0;
+        lastConnAttempt = 0;                   // nothing picked: search again now
+      }
+      if (millis() - lastConnAttempt > 3000 || lastConnAttempt == 0) {
+        lastConnAttempt = millis();
+        if (connectBluetooth()) { conn = CS_ELM_INIT; elmInitFails = 0; }
+      }
+      return;
+
+    case CS_ELM_INIT:
+      if (initElm()) {
+        rememberAdapter(candidateAddr);        // it answered as an OBD adapter
+        resetReadings();
+        conn = CS_RUNNING;
+        nextPendingCheckMs = millis() + PENDING_FIRST_S * 1000UL;
+        beep(1800, 80);
+        fullRedraw();
+      } else {
+        delay(2000);
+        // Not an OBD adapter (or not answering): after 3 tries, drop it and search again
+        if (!SerialBT.connected() || ++elmInitFails >= 3) {
+          SerialBT.disconnect();
+          conn = CS_BT_CONNECTING;
+          lastConnAttempt = 0;
+        }
+      }
+      return;
+
+    case CS_RUNNING:
+      if (!SerialBT.connected()) {
+        conn = CS_BT_CONNECTING;
+        lastConnAttempt = 0;
+        resetReadings();
+        worstLevel = 0;
+        setLed(false, false, !nightNow());   // blue = looking for the adapter (as at power-on)
+        return;
+      }
+      break;
+  }
+
+  expireReadings();
+
+  handleTouch();
+
+  // Disarm a MAINT confirm after 5 s
+  if (armed >= 0 && millis() - armedAt > 5000) {
+    armed = -1;
+    if (page == PAGE_MAINT) drawMaintPage(true);
+  }
+
+  // Disarm clear after 5 s
+  if (clearArmed && millis() - clearArmedAt > 5000) {
+    clearArmed = false;
+    if (page == PAGE_CODES) drawCodesPage();
+  }
+
+  // First connection ever: ask the truck which readings it supports
+  if (pending == PA_NONE && ecuSeen && !scanned && !scanTried) {
+    pending = PA_SCAN;
+    scanTried = true;
+  }
+
+  // Background pending-code check (only once the ECU is answering)
+  if (pending == PA_NONE && ecuSeen && (int32_t)(millis() - nextPendingCheckMs) >= 0) {
+    pending = PA_AUTO_PENDING;
+    nextPendingCheckMs = millis() + PENDING_EVERY_MIN * 60000UL;
+  }
+
+  // Blocking code commands only run between PID queries
+  if (pending != PA_NONE && !queryInFlight) {
+    PendingAction a = pending;
+    pending = PA_NONE;
+    if (a == PA_READ)  doReadCodes();
+    if (a == PA_CLEAR) doClearCodes();
+    if (a == PA_AUTO_PENDING) doAutoPending();
+    if (a == PA_SCAN) doScan();
+  } else {
+    pollStep();
+  }
+
+  maybeSaveMaint();
+  updateStatus();
+  drawHeartbeat();
+  drawMaintBadge();
+  drawPage(false);
+  updateAlarms();
+}

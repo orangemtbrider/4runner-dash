@@ -1,0 +1,14 @@
+# Private notes and research (not part of the public project)
+research/
+FourRunnerDash/CLAUDE.md
+CLAUDE.md
+
+# Build output and generated previews
+tools/sim/build/
+tools/preview_out/
+tools/look/backups/
+*.o
+*.ppm
+
+# macOS
+.DS_Store

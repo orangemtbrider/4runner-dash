@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4Runner Dash · Look Customizer</title>
+<style>
+  :root {
+    --bg: #141517; --panel: #1d1f22; --line: #2e3136; --text: #eceef1; --dim: #9aa0a8;
+    --accent: #3fa9ff; --ok: #3ccf6e; --low: #f0b429; --bad: #ff5a52; --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 12px; padding: 12px 20px;
+           background: rgba(20,21,23,.95); border-bottom: 1px solid var(--line); backdrop-filter: blur(6px); }
+  header h1 { font-size: 18px; margin: 0 auto 0 0; font-weight: 600; }
+  header h1 span { color: var(--dim); font-weight: 400; }
+  button { font: inherit; color: var(--text); background: #2a2d31; border: 1px solid #3a3e44; border-radius: 8px;
+           padding: 9px 16px; cursor: pointer; }
+  button:hover { background: #33373c; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #04121f; font-weight: 600; padding: 10px 26px; }
+  button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  main { display: grid; grid-template-columns: minmax(660px, 1fr) 440px; gap: 20px; padding: 20px; align-items: start; }
+  .preview { position: sticky; top: 76px; }
+  .screen-wrap { background: #000; border-radius: 14px; padding: 16px; border: 1px solid var(--line); width: fit-content; }
+  canvas#big { display: block; width: 640px; height: 480px; image-rendering: pixelated; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0 6px; max-width: 674px; }
+  .tabs button { padding: 7px 12px; font-size: 14px; }
+  .tabs button.on { background: var(--accent); border-color: var(--accent); color: #04121f; font-weight: 600; }
+  .note { color: var(--dim); font-size: 13px; max-width: 674px; }
+  .side { display: flex; flex-direction: column; gap: 14px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; }
+  section h2 { font-size: 13px; letter-spacing: .06em; text-transform: uppercase; color: var(--dim); margin: 0 0 10px; font-weight: 600; }
+  .presets { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .presets button { text-align: left; padding: 10px 12px; }
+  .presets b { display: block; }
+  .presets small { color: var(--dim); font-size: 12.5px; }
+  .row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 10px; padding: 7px 0; border-top: 1px solid #26292d; }
+  .row:first-of-type { border-top: 0; }
+  .row label b { font-weight: 500; display: block; }
+  .row label small { color: var(--dim); font-size: 12.5px; }
+  .ctl { display: flex; align-items: center; gap: 8px; }
+  input[type=color] { width: 52px; height: 34px; border: 1px solid #3a3e44; border-radius: 8px; background: none; padding: 2px; cursor: pointer; }
+  input[type=range] { width: 150px; accent-color: var(--accent); }
+  input[type=text] { font: 15px ui-monospace, Menlo, monospace; width: 170px; padding: 7px 9px; border-radius: 8px;
+                     border: 1px solid #3a3e44; background: #111214; color: var(--text); }
+  .hex { font: 12px ui-monospace, Menlo, monospace; color: var(--dim); width: 52px; }
+  .num { font: 14px ui-monospace, Menlo, monospace; width: 44px; text-align: right; }
+  .seg { display: inline-flex; border: 1px solid #3a3e44; border-radius: 8px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; padding: 7px 12px; font-size: 14px; background: #24272b; }
+  .seg button.on { background: var(--accent); color: #04121f; font-weight: 600; }
+  .checks { list-style: none; margin: 0; padding: 0; }
+  .checks li { display: grid; grid-template-columns: 22px 1fr auto; gap: 8px; padding: 4px 0; font-size: 14px; }
+  .checks .v { color: var(--dim); font: 12.5px ui-monospace, Menlo, monospace; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; margin-top: 4px; }
+  .ok .dot { background: var(--ok); } .low .dot { background: var(--low); } .bad .dot { background: var(--bad); }
+  .summary { font-weight: 600; margin-bottom: 8px; }
+  .summary.ok { color: var(--ok); } .summary.low { color: var(--low); } .summary.bad { color: var(--bad); }
+  details summary { cursor: pointer; color: var(--dim); font-size: 13px; margin-top: 6px; }
+  #status { font-size: 14px; color: var(--dim); max-width: 420px; text-align: right; }
+  #status.good { color: var(--ok); } #status.err { color: var(--bad); }
+  .errors { color: var(--bad); font-size: 14px; margin: 0; padding-left: 18px; }
+  @media (max-width: 1160px) { main { grid-template-columns: 1fr; } .preview { position: static; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>4Runner Dash <span>· Look Customizer</span></h1>
+  <span id="status">Loading…</span>
+  <button id="undo" title="Go back to what's saved in theme.h now">Undo changes</button>
+  <button id="save" class="primary">Save look</button>
+</header>
+<main>
+  <div class="preview">
+    <div class="screen-wrap"><canvas id="big" width="320" height="240"></canvas></div>
+    <div class="tabs" id="tabs"></div>
+    <p class="note">This preview runs the dash's own drawing code on your Mac, so layout and text are exactly what the
+      board draws. The real screen's colours look a little different (it's a cheap panel, and viewing angle matters),
+      so judge final colours on the dash itself.</p>
+  </div>
+  <div class="side">
+    <section>
+      <h2>Start from a look</h2>
+      <div class="presets" id="presets"></div>
+    </section>
+    <section id="readability">
+      <h2>Readability check</h2>
+      <div class="summary" id="sum"></div>
+      <ul class="errors" id="errs"></ul>
+      <ul class="checks" id="problems"></ul>
+      <details><summary>Show every check</summary><ul class="checks" id="allchecks"></ul></details>
+    </section>
+    <div id="groups"></div>
+  </div>
+</main>
+<script>
+const $ = (s) => document.querySelector(s);
+let S = null;              // state from the server
+let vals = {};             // what the controls show now
+let frames = null, screen = 0, blocked = false, seq = 0, timer = null;
+
+// RGB565 <-> #rrggbb (the screen has 5 bits red, 6 green, 5 blue)
+const to565 = (hex) => { const n = parseInt(hex.slice(1), 16);
+  return (((n >> 19) & 31) << 11) | (((n >> 10) & 63) << 5) | ((n >> 3) & 31); };
+const toHex = (c) => { const r = ((c >> 11) & 31) * 255 / 31 | 0, g = ((c >> 5) & 63) * 255 / 63 | 0, b = (c & 31) * 255 / 31 | 0;
+  return '#' + [r, g, b].map(x => x.toString(16).padStart(2, '0')).join(''); };
+const hex4 = (c) => '0x' + c.toString(16).toUpperCase().padStart(4, '0');
+
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) k.startsWith('on') ? e.addEventListener(k.slice(2), v) : e.setAttribute(k, v);
+  for (const k of kids) e.append(k);
+  return e;
+}
+
+function buildControls() {
+  const groups = {};
+  for (const f of S.fields) (groups[f.group] ||= []).push(f);
+  const box = $('#groups'); box.innerHTML = '';
+  for (const [name, fields] of Object.entries(groups)) {
+    const sec = el('section', {}, el('h2', {}, name));
+    for (const f of fields) sec.append(el('div', { class: 'row' },
+      el('label', { for: 'f_' + f.key }, el('b', {}, f.label), el('small', {}, f.hint || '')), control(f)));
+    box.append(sec);
+  }
+}
+
+function control(f) {
+  const set = (v) => { vals[f.key] = v; changed(); };
+  if (f.kind === 'color') {
+    const inp = el('input', { type: 'color', id: 'f_' + f.key });
+    const hx = el('span', { class: 'hex' });
+    inp.addEventListener('input', () => { set(to565(inp.value)); });
+    inp.addEventListener('change', () => { inp.value = toHex(vals[f.key]); });   // snap to what the screen can show
+    f.sync = () => { inp.value = toHex(vals[f.key]); hx.textContent = hex4(vals[f.key]); };
+    return el('div', { class: 'ctl' }, inp, hx);
+  }
+  if (f.kind === 'int') {
+    const inp = el('input', { type: 'range', min: f.min, max: f.max, step: 1, id: 'f_' + f.key });
+    const out = el('span', { class: 'num' });
+    inp.addEventListener('input', () => set(+inp.value));
+    f.sync = () => { inp.value = vals[f.key]; out.textContent = vals[f.key] + ' ' + (f.unit || ''); };
+    return el('div', { class: 'ctl' }, inp, out);
+  }
+  if (f.kind === 'bool' || f.kind === 'choice') {
+    const opts = f.kind === 'bool' ? [[1, 'On'], [0, 'Off']] : f.choices;
+    const seg = el('div', { class: 'seg', id: 'f_' + f.key });
+    const btns = opts.map(([v, label]) => { const b = el('button', { type: 'button', onclick: () => set(v) }, label); b.dataset.v = v; return b; });
+    seg.append(...btns);
+    f.sync = () => btns.forEach(b => b.classList.toggle('on', +b.dataset.v === vals[f.key]));
+    return seg;
+  }
+  const inp = el('input', { type: 'text', id: 'f_' + f.key, maxlength: f.maxchars, spellcheck: 'false' });
+  if (f.charset === 'smallfont') inp.style.textTransform = 'uppercase';   // header font has capitals only
+  inp.addEventListener('input', () => set(f.charset === 'smallfont' ? inp.value.toUpperCase() : inp.value));
+  f.sync = () => { if (document.activeElement !== inp) inp.value = vals[f.key]; };
+  return inp;
+}
+
+function syncAll() { S.fields.forEach(f => f.sync && f.sync()); }
+function changed() { syncAll(); clearTimeout(timer); timer = setTimeout(render, 90); setStatus(dirty() ? 'Not saved yet' : 'Saved look', ''); }
+function dirty() { return S.fields.some(f => vals[f.key] !== S.saved[f.key]); }
+function setStatus(t, cls) { const s = $('#status'); s.textContent = t; s.className = cls || ''; }
+
+async function render() {
+  const my = ++seq;
+  const r = await fetch('/api/render', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ values: vals }) });
+  if (my !== seq) return;            // a newer change is already on its way
+  if (!r.ok) { setStatus('Preview failed: ' + ((await r.json()).error || r.status), 'err'); return; }
+  const meta = JSON.parse(atob(r.headers.get('X-Checks')));
+  frames = new Uint8Array(await r.arrayBuffer());
+  draw(); showChecks(meta);
+}
+
+function draw() {
+  if (!frames) return;
+  const ctx = $('#big').getContext('2d'), img = ctx.createImageData(320, 240), off = screen * 320 * 240 * 2;
+  for (let i = 0; i < 320 * 240; i++) {
+    const c = frames[off + i * 2] | (frames[off + i * 2 + 1] << 8);   // stored little-endian
+    img.data[i * 4] = ((c >> 11) & 31) * 255 / 31; img.data[i * 4 + 1] = ((c >> 5) & 63) * 255 / 63;
+    img.data[i * 4 + 2] = (c & 31) * 255 / 31; img.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+function showChecks({ checks, errors }) {
+  const bad = checks.filter(c => c.level === 'bad'), low = checks.filter(c => c.level === 'low');
+  blocked = bad.length > 0 || errors.length > 0;
+  const sum = $('#sum');
+  if (blocked) { sum.textContent = 'Fix the red items before saving: they would be hard to read in the truck.'; sum.className = 'summary bad'; }
+  else if (low.length) { sum.textContent = 'OK to save. Yellow items are readable but below the usual guideline.'; sum.className = 'summary low'; }
+  else { sum.textContent = 'Everything is easy to read, and alarms stand out.'; sum.className = 'summary ok'; }
+  $('#errs').replaceChildren(...errors.map(e => el('li', {}, e)));
+  const li = (c) => el('li', { class: c.level, title: c.need }, el('span', { class: 'dot' }), el('span', {}, c.what), el('span', { class: 'v' }, c.value));
+  $('#problems').replaceChildren(...[...bad, ...low].map(li));
+  $('#allchecks').replaceChildren(...checks.map(li));
+  $('#save').disabled = blocked;
+}
+
+async function save() {
+  setStatus('Saving…');
+  const r = await fetch('/api/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ values: vals }) });
+  const j = await r.json();
+  if (!r.ok) { setStatus('Not saved: ' + [...(j.errors || []), ...(j.blocked || []).map(b => b + ' is hard to read')].join('; '), 'err'); return; }
+  S.saved = { ...vals };
+  setStatus('Saved to theme.h. Ask Claude to flash it when the dash is plugged in.' + (j.backup ? ' (Old look kept in ' + j.backup + ')' : ''), 'good');
+}
+
+async function start() {
+  S = await (await fetch('/api/state')).json();
+  vals = { ...S.saved };
+  const tabs = $('#tabs');
+  S.screens.forEach((name, i) => tabs.append(el('button', { type: 'button', onclick: (e) => {
+    screen = i; [...tabs.children].forEach(b => b.classList.toggle('on', b === e.currentTarget)); draw(); } },
+    name.charAt(0) + name.slice(1).toLowerCase())));
+  tabs.children[0].classList.add('on');
+  $('#presets').replaceChildren(...S.presets.map(p => el('button', { type: 'button', onclick: () => { vals = { ...p.values }; changed(); } },
+    el('b', {}, p.name), el('small', {}, p.about))));
+  buildControls(); syncAll(); setStatus('Saved look'); render();
+  $('#save').addEventListener('click', save);
+  $('#undo').addEventListener('click', () => { vals = { ...S.saved }; changed(); });
+  addEventListener('beforeunload', (e) => { if (dirty()) e.preventDefault(); });
+}
+start().catch(e => setStatus('Could not start: ' + e, 'err'));
+</script>
+</body>
+</html>
