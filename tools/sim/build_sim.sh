@@ -40,6 +40,7 @@ elif [[ -f "$SKETCH/theme.h" ]]; then
   cp "$SKETCH/theme.h" "$BUILD/theme.h"
 fi
 cp "$SKETCH"/*.h "$BUILD/" 2>/dev/null || true   # font_smooth.h and other sketch headers
+[[ -d "$SKETCH/profiles" ]] && cp -R "$SKETCH/profiles" "$BUILD/"   # vehicle profiles
 [[ "$MODE" == runtime ]] && cp "$HERE/theme_runtime.h" "$BUILD/theme.h"
 cp "$HERE/dash_sim.cpp" "$BUILD/"
 mkdir -p "${OUT:h}"

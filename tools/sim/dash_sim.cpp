@@ -92,7 +92,8 @@ static const Screen SCREENS[] = {
       setReading(P_TRANS, 108); setReading(P_COOLANT, 112); setReading(P_RPM, 2400);
       tripMaxTrans = 108; trendDir = 1; minsToHot = 4; hotTarget = TRANS_CRIT_C;
       showPage(PAGE_MAIN); } },
-  { "FUEL", [] { setReading(P_LTFT2, 11.7f); showPage(PAGE_FUEL); } },
+  { "FUEL", [] { setReading(P_LTFT2, 11.7f); setReading(P_MAF, 9.8f); setReading(P_ECON, 13.4f);
+                 setReading(P_TRIPECON, 14.8f); tripEconM = 42300; showPage(PAGE_FUEL); } },
   { "CODES", [] {
       dtcCount = 2; dtcCodes[0] = "P0420"; dtcCodes[1] = "P0171";
       pendCount = 1; pendCodes[0] = "P0300";

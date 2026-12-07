@@ -260,11 +260,19 @@ def theme_text(v):
 #define HEADER_LINE   {v['HEADER_LINE']}       // 1 = line under the header, 0 = none
 
 // --- Header ----------------------------------------------------------
+// A vehicle profile (profiles/*.h) sets its own name; this is used when it doesn't.
+#ifndef HEADER_TITLE
 #define HEADER_TITLE  {s('HEADER_TITLE')}   // name at top left (capitals, up to 11 characters)
+#endif
 
 // --- Connection screen title -----------------------------------------
+// Vehicle profiles for other trucks set a plain title (the chrome lettering spells 4RUNNER).
+#ifndef TITLE_STYLE
 #define TITLE_STYLE   {v['TITLE_STYLE']}                // 0 = chrome 4RUNNER lettering, 1 = plain text
+#endif
+#ifndef TITLE_TEXT
 #define TITLE_TEXT    {s('TITLE_TEXT')}   // plain-text title (TITLE_STYLE 1, or if memory is short)
+#endif
 #define SUBTITLE_TEXT {s('SUBTITLE_TEXT')}     // line under the chrome lettering
 """
 

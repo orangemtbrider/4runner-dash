@@ -1,6 +1,8 @@
 /*
-  FourRunnerDash — ESP32 "Cheap Yellow Display" + Veepeak VP11 dash
-  for a 1999 Toyota 4Runner (5VZ-FE, ISO 9141-2 / K-line OBD-II)
+  FourRunnerDash (Hakari Gauge): ESP32 "Cheap Yellow Display" + Veepeak VP11 dash
+  for older Toyota trucks. Built and tested on a 1999 4Runner (5VZ-FE, automatic,
+  ISO 9141-2 / K-line OBD-II); other trucks are set up with a vehicle profile
+  (profiles/ folder, picked in local_config.h).
 
   Hardware
     - ESP32-2432S028R ("Cheap Yellow Display", ILI9341 + XPT2046 touch)
@@ -16,11 +18,11 @@
     - Partition Scheme: Huge APP (3MB No OTA/1MB SPIFFS)   <-- required, Bluetooth is big
 
   Pages (tap the bottom bar to switch)
-    MAIN  : Trans temp, coolant, RPM, speed, battery volts, intake air temp
-    FUEL  : Short/long fuel trims for both banks, throttle %, engine load %
+    MAIN  : Trans temp (or volts, if the truck has none), coolant, RPM, speed, volts, intake air temp
+    FUEL  : Fuel economy (if the truck reports MAF), fuel trims, throttle %, engine load %
     CODES : Stored + pending codes, freeze frame, clear codes (two-tap confirm)
-    MAINT : Km estimate, oil reminder, trans heat, thermostat, fuel trim
-    INFO  : Battery at key-on, charging volts, screen dimming, truck scan
+    MAINT : Km/mile estimate, oil reminder, trans heat, thermostat, fuel trim
+    INFO  : Battery at key-on, charging volts, screen dimming, units, truck scan
 
   Read-only by design: the only thing this sends that changes anything in
   the truck is "clear codes", and that needs two taps.
@@ -38,118 +40,277 @@
 // =====================================================================
 //  USER SETTINGS — change these to suit
 // =====================================================================
+// Every setting below can be changed for one dash without editing this file:
+// create local_config.h in this folder (it's not shared on GitHub), pick the
+// vehicle profile there, and #define any setting you want different.
+// profiles/README.md has ready-made local_config.h templates.
+
+// Where trans temp comes from (a vehicle profile sets TRANS_SOURCE to one of these)
+#define TRANS_NONE        0   // the truck doesn't report it ('96-'98, manuals, Land Cruiser 80)
+#define TRANS_PID_B4      1   // Toyota mode 01 PID B4 ('99-'02 3rd-gen 4Runner automatics)
+#define TRANS_TOYOTA_EXT  2   // Toyota mode 21 PID D9 to the engine ECU (2005+ CAN trucks), see below
+
+// Hero cards on the MAIN page (a vehicle profile sets HERO_LAYOUT)
+#define HERO_TRANS_COOLANT 0  // trans temp + coolant
+#define HERO_COOLANT_VOLTS 1  // coolant + battery volts, for trucks with no trans temp
+
+#if __has_include("local_config.h")
+#include "local_config.h"
+#endif
+
+// No profile picked: the '99-'02 3rd-gen 4Runner automatic (the truck this was built on)
+#ifndef PROFILE_NAME
+#include "profiles/4runner_3rdgen_auto.h"
+#endif
+#ifndef TRANS_SOURCE
+#error "The vehicle profile must set TRANS_SOURCE"
+#endif
+#ifndef HERO_LAYOUT
+#if TRANS_SOURCE == TRANS_NONE
+#define HERO_LAYOUT HERO_COOLANT_VOLTS
+#else
+#define HERO_LAYOUT HERO_TRANS_COOLANT
+#endif
+#endif
+
+// TRANS_TOYOTA_EXT (GX470, 4th-gen 4Runner V8; A750 automatic, 2005+ on CAN).
+// UNVERIFIED: nobody has run this on one of those trucks for this project yet. The
+// dash prints every 21D9 reply on the serial monitor so the bytes can be checked
+// against Techstream or a ScanGauge; a reading that never arrives just shows N/A.
+// What the published sources say (checked 2026-12-07):
+//  - Request: header 7E0 (engine ECU), mode 21 PID D9, "21D9". The 2010+ request
+//    2182 doesn't apply to these years. ScanGauge X-Gauge list (TXD 07E021D9, "CANSF
+//    Pre 2010", "4-Runner 2005+"): scangauge.com/support/x-gauge-commands/toyota-lexus-scion/
+//    and scangauge.com/xgauge/toyota-lexus-scion-cansf-transmission-temperature/ ;
+//    GX owners: forum.ih8mud.com/threads/transmission-temps-a750f.1352756/
+//  - Pan temp: Torque Pro bytes E,F, F = ((E*256+F)*7/100-400)/10, used here as
+//    C = (E*256+F)*7/1800 - 40. Three owner write-ups agree, e.g.
+//    4runners.com/threads/monitor-trans-temps-torque-pro-app-android-obd-jumper-method.25302/
+//    (also toyota-4runner.org thread 174257, tacomaworld thread 183560).
+//  - Torque converter temp: same formula on bytes G,H. One source only (an '09 V8
+//    owner), and one 4th-gen owner could only get the pan temp.
+//  - Not settled: one ScanGauge variant (RXF 046105D90000, RXD 4008) reads, by our
+//    reading of ScanGauge's bit numbering, a single byte one place earlier. If the dash's pan temp is off by a lot from
+//    Techstream, try TOYOTA_EXT_PAN_BYTE 3 / TOYOTA_EXT_TC_BYTE 5 in local_config.h.
+//  - 2003-04 trucks are ISO/KWP, not CAN; the dash then asks mode 01 PID B4 instead,
+//    reported working on 2003-04 GX470s (same ih8mud thread).
+#ifndef TOYOTA_EXT_PAN_BYTE
+#define TOYOTA_EXT_PAN_BYTE 4      // E: data bytes counted from 0 after "61D9"
+#endif
+#ifndef TOYOTA_EXT_TC_BYTE
+#define TOYOTA_EXT_TC_BYTE  6      // G
+#endif
 
 // Bluetooth name of the OBD adapter. Alex's VP11 (Android version) shows up as
 // "OBDII" (seen by the dash's own scan, 2026-12-06). If the exact name doesn't
 // connect, the dash also accepts any nearby device whose name matches one of
 // OBD_NAMES ignoring capitals, connects by its address, and remembers it.
+// A name ending in * matches any name that starts with it ("OBDLINK*" also
+// matches "OBDLink LX").
+#ifndef OBD_BT_NAME
 #define OBD_BT_NAME        "OBDII"
-const char *OBD_NAMES[] = { "OBDII", "OBD2", "VEEPEAK" };
+#endif
+const char *OBD_NAMES[] = { "OBDII", "OBD2", "VEEPEAK", "OBDLINK*" };
+#ifndef OBD_BT_PIN
 #define OBD_BT_PIN         "1234"      // VP11 PIN for the Android version (Veepeak)
+#endif
 
 // Optional: connect by MAC address instead of name (more reliable).
-// Set USE_OBD_MAC to true and fill in the address shown on your phone.
+// Set USE_OBD_MAC to true and fill in the address shown on your phone,
+// e.g. #define OBD_MAC_BYTES { 0x00, 0x1D, 0xA5, 0x12, 0x34, 0x56 }
+#ifndef USE_OBD_MAC
 #define USE_OBD_MAC        false
-uint8_t OBD_MAC[6] = {0x00, 0x1D, 0xA5, 0x00, 0x00, 0x00};
+#endif
+#ifndef OBD_MAC_BYTES
+#define OBD_MAC_BYTES      { 0x00, 0x1D, 0xA5, 0x00, 0x00, 0x00 }
+#endif
+uint8_t OBD_MAC[6] = OBD_MAC_BYTES;
 
-// Units
+// Units shown on the very first power-on. After that, INFO > UNITS switches them
+// and the choice is remembered. Alarms and saved values always work in °C and km.
+#ifndef USE_FAHRENHEIT
 #define USE_FAHRENHEIT     false       // false = °C, true = °F
+#endif
+#ifndef USE_MPH
+#define USE_MPH            false       // false = km/h and km, true = mph and miles
+#endif
 
 // Alarm thresholds (always in °C / volts)
+#ifndef TRANS_WARN_C
 #define TRANS_WARN_C       105         // ~220 °F  — fluid starting to cook
+#endif
+#ifndef TRANS_CRIT_C
 #define TRANS_CRIT_C       120         // ~250 °F  — back off now
+#endif
+#ifndef COOLANT_WARN_C
 #define COOLANT_WARN_C     105
+#endif
+#ifndef COOLANT_CRIT_C
 #define COOLANT_CRIT_C     110
+#endif
+#ifndef VOLTS_LOW
 #define VOLTS_LOW          12.0        // below this with engine running = charging problem
+#endif
 
 // Display quirks — some CYD batches need one of these flipped
 // Board version. Alex's board has two USB ports (micro-USB + USB-C): the "CYD2USB"
 // version, whose screen shows inverted colours unless told otherwise, and looks
 // better with a gamma tweak (both per the witnessmenow CYD notes). Set false for
 // the original board with only a micro-USB port.
+#ifndef BOARD_TWO_USB
 #define BOARD_TWO_USB      true
+#endif
+#ifndef DISPLAY_INVERT
 #define DISPLAY_INVERT     BOARD_TWO_USB   // flip this if colours look like a photo negative
+#endif
+#ifndef DISPLAY_ROTATION
 #define DISPLAY_ROTATION   1           // 1 = landscape, USB port on the right; 3 = flipped
+#endif
 
 // Startup animation: chrome emblem + "4RUNNER" (~3.3 s) at power-on.
 // Off by default: the emblem is a personal touch modelled on a car maker's badge.
-// To turn it on for your own dash, create local_config.h in this folder with
+// To turn it on for your own dash, put this in local_config.h:
 //   #define BOOT_ANIMATION true
-// (local_config.h is not shared). Never runs after a freeze restart.
-#if __has_include("local_config.h")
-#include "local_config.h"
-#endif
+// Never runs after a freeze restart.
 #ifndef BOOT_ANIMATION
 #define BOOT_ANIMATION     false
 #endif
 
 // Touch calibration (raw XPT2046 readings at screen edges)
+#ifndef TOUCH_X_MIN
 #define TOUCH_X_MIN        200
+#endif
+#ifndef TOUCH_X_MAX
 #define TOUCH_X_MAX        3700
+#endif
+#ifndef TOUCH_Y_MIN
 #define TOUCH_Y_MIN        240
+#endif
+#ifndef TOUCH_Y_MAX
 #define TOUCH_Y_MAX        3800
+#endif
 
-// Oil change reminder (the '99 can't report its odometer, so the dash counts km itself)
+// Oil change reminder (older trucks can't report the odometer, so the dash counts
+// the distance itself). Always set in km, whatever the display units: the vehicle
+// profile sets the default interval; 8047 km = 5,000 miles.
+#ifndef OIL_INTERVAL_KM
 #define OIL_INTERVAL_KM    5000        // km between oil changes
+#endif
+#ifndef OIL_WARN_KM
 #define OIL_WARN_KM        500         // header goes amber this many km before due
+#endif
 
 // Thermostat check (each trip): coolant should reach THERMO_OK_C within
-// THERMO_DRIVE_MIN minutes of driving above 20 km/h. Check THERMO_OK_C against
-// your repair manual's thermostat opening temperature (commonly listed 80-84 C).
+// THERMO_DRIVE_MIN minutes of driving above 20 km/h. The vehicle profile sets
+// THERMO_OK_C; check it against your repair manual's thermostat opening temperature.
+#ifndef THERMO_OK_C
 #define THERMO_OK_C        80
+#endif
+#ifndef THERMO_DRIVE_MIN
 #define THERMO_DRIVE_MIN   15
+#endif
 
 // Trans fluid heat: minutes at or above TRANS_HOT_C since the last fluid change.
 // TRANS_HEAT_LIMIT_MIN is a starting point, NOT a Toyota figure: set your own.
+#ifndef TRANS_HOT_C
 #define TRANS_HOT_C        100
+#endif
+#ifndef TRANS_HEAT_LIMIT_MIN
 #define TRANS_HEAT_LIMIT_MIN 600
+#endif
 
 // Fuel trim watch: long-term trim beyond +/- FT_WARN_PCT on 3 readings in a row,
 // judged only once coolant is at least FT_WARM_C. 10% is a common rule of thumb
 // for "worth investigating", not a Toyota spec.
+#ifndef FT_WARN_PCT
 #define FT_WARN_PCT        10
+#endif
+#ifndef FT_WARM_C
 #define FT_WARM_C          70
+#endif
+
+// Fuel economy from the mass air flow sensor (PID 10) and speed, shown on FUEL.
+// Only on trucks that report MAF (INFO > SCAN TRUCK shows "MAF: yes"). It's an
+// estimate: see the constants by fuelRateLph(). false = never ask for MAF.
+#ifndef FUEL_ECONOMY
+#define FUEL_ECONOMY       true
+#endif
 
 // Pending codes (mode 07, read-only): checked this long after connecting, then every
+#ifndef PENDING_FIRST_S
 #define PENDING_FIRST_S    20
+#endif
+#ifndef PENDING_EVERY_MIN
 #define PENDING_EVERY_MIN  10
+#endif
 
 // Screen dimming. The CYD's light sensor reads 0 in bright light and higher
 // numbers in the dark, and it isn't very precise. The INFO page shows the live
 // reading: note it at dusk and set these two. INFO > SCREEN also forces DAY/NIGHT.
+#ifndef BRIGHT_DAY
 #define BRIGHT_DAY         255         // backlight, 0-255
+#endif
+#ifndef BRIGHT_NIGHT
 #define BRIGHT_NIGHT       40
+#endif
+#ifndef LDR_NIGHT_ABOVE
 #define LDR_NIGHT_ABOVE    600         // switch to night brightness above this reading
+#endif
+#ifndef LDR_DAY_BELOW
 #define LDR_DAY_BELOW      300         // back to day brightness below this
+#endif
 
 // Light on the back of the board. INFO > LED MODE cycles STATUS (green = ECU
 // answering), RAINBOW and OFF; the choice is remembered. In every mode an alarm
 // still takes over the light (amber, or flashing red) and it's blue while
 // searching for the adapter.
+#ifndef RAINBOW_CYCLE_MS
 #define RAINBOW_CYCLE_MS   6000        // one trip round the colour wheel
+#endif
+#ifndef RAINBOW_DAY
 #define RAINBOW_DAY        255         // rainbow brightness, 0-255
+#endif
+#ifndef RAINBOW_NIGHT
 #define RAINBOW_NIGHT      40          // dimmer at night so it doesn't glare
+#endif
 
 // Speed correction for non-stock tire sizes. Drive at a steady speed, compare the
 // SPEED tile with a phone GPS app, and set this to GPS / dash
-// (e.g. GPS 100, dash 95 -> 1.053). Applies to speed, km counted and the thermostat check.
+// (e.g. GPS 100, dash 95 -> 1.053). Applies to speed, distance counted, fuel
+// economy and the thermostat check.
+#ifndef SPEED_CORRECTION
 #define SPEED_CORRECTION   1.000
+#endif
 
 // Trans trend: arrow on the TRANS tile when it's rising/falling at least this fast,
 // and "105C in ~6 min" when the next threshold is this close at the current rate
+#ifndef TREND_MIN_RATE
 #define TREND_MIN_RATE     0.5         // C per minute
+#endif
+#ifndef TREND_SHOW_MIN
 #define TREND_SHOW_MIN     10
+#endif
 
 // Battery check at key-on (engine off). Typical lead-acid resting voltages are about
 // 12.6 V full, 12.4 V ~75%, 12.2 V ~50%. Right after a drive it reads high.
+#ifndef BATT_OK_V
 #define BATT_OK_V          12.4
+#endif
+#ifndef BATT_WEAK_V
 #define BATT_WEAK_V        12.2
+#endif
+#ifndef BATT_V_OFFSET
 #define BATT_V_OFFSET      0.0         // added to the adapter's reading; set from a multimeter check
+#endif
 
 // Freeze protection: restart the dash if the program stops running this long
+#ifndef WATCHDOG_S
 #define WATCHDOG_S         90          // adapter init can block ~60 s worst case
+#endif
 
+#ifndef BUZZER_ENABLED
 #define BUZZER_ENABLED     true        // speaker/buzzer on the CYD "SPEAK" connector (GPIO 26)
+#endif
 
 // =====================================================================
 //  CYD pin map (ESP32-2432S028R) — don't change unless your board differs
@@ -179,6 +340,7 @@ uint8_t OBD_MAC[6] = {0x00, 0x1D, 0xA5, 0x00, 0x00, 0x00};
 // =====================================================================
 #include "theme.h"
 #include "font_smooth.h"   // smooth number/label font (tools/make_font.py)
+static_assert(sizeof(HEADER_TITLE) <= 12, "HEADER_TITLE is longer than 11 characters");
 
 // =====================================================================
 //  Globals
@@ -204,6 +366,9 @@ const int BTN_TOUCH_PAD = 10;   // page buttons also take taps this far above th
 enum PidId {
   P_TRANS, P_COOLANT, P_RPM, P_SPEED, P_VOLTS, P_IAT,
   P_STFT1, P_LTFT1, P_STFT2, P_LTFT2, P_TPS, P_LOAD,
+  P_MAF,                     // mass air flow, for fuel economy
+  P_TRANS2,                  // torque converter temp (TRANS_TOYOTA_EXT only; arrives with P_TRANS)
+  P_ECON, P_TRIPECON,        // fuel economy now / this trip: worked out here, never asked for
   P_COUNT
 };
 
@@ -227,7 +392,7 @@ Reading rd[P_COUNT];
 // A value outside lo..hi is believed only when two replies in a row agree.
 // The trailing "1" in each command tells the adapter to expect one reply,
 // which is faster on the K-line (same as ELMduino sent before).
-enum ReplyFmt { F_TEMP, F_TRANS, F_RPM, F_RAW, F_TRIM, F_PCT, F_VOLTS };
+enum ReplyFmt { F_TEMP, F_TRANS, F_RPM, F_RAW, F_TRIM, F_PCT, F_VOLTS, F_MAF, F_NONE };
 struct PidSpec { const char *cmd; const char *hdr; uint8_t nBytes; ReplyFmt fmt; float lo, hi; };
 const PidSpec SPEC[P_COUNT] = {
   { "01B41", "41B4", 1, F_TRANS, -39, 150 },  // TRANS (Toyota): A - 40; raw 0 = no data
@@ -242,19 +407,26 @@ const PidSpec SPEC[P_COUNT] = {
   { "01091", "4109", 1, F_TRIM, -100, 100 },  // LTFT B2
   { "01111", "4111", 1, F_PCT,     0, 100 },  // THROTTLE: A * 100 / 255
   { "01041", "4104", 1, F_PCT,     0, 100 },  // LOAD: A * 100 / 255
+  { "01101", "4110", 2, F_MAF,     0, 655.35f }, // MAF: (256A + B) / 100 g/s
+  { "",      "",     0, F_NONE,  -39, 150 },  // T/C: comes in the P_TRANS reply (TRANS_TOYOTA_EXT)
+  { "",      "",     0, F_NONE,    0, 0 },    // ECON: worked out from MAF and speed
+  { "",      "",     0, F_NONE,    0, 0 },    // TRIP ECON
 };
 const uint32_t STALE_MS = 10000;      // a value older than this shows "--"
 const uint8_t  NO_DATA_LIMIT = 8;     // NO DATA replies in a row before N/A
 
 const char *LABELS[P_COUNT] = {
   "TRANS", "COOLANT", "RPM", "SPEED", "VOLTS", "INTAKE",
-  "STFT B1", "LTFT B1", "STFT B2", "LTFT B2", "THROTTLE", "LOAD"
+  "STFT B1", "LTFT B1", "STFT B2", "LTFT B2", "THROTTLE", "LOAD",
+  "MAF", "T/C", "ECON", "TRIP AVG"
 };
 
 // Standard mode 01 PID for each reading, for the "what does my truck support" scan.
-// 0 = not covered by the scan: volts come from the adapter, and trans temp is
-// Toyota's B4, which is always tried.
-const uint8_t PID_CODE[P_COUNT] = { 0, 0x05, 0x0C, 0x0D, 0, 0x0F, 0x06, 0x07, 0x08, 0x09, 0x11, 0x04 };
+// 0 = not covered by the scan: volts come from the adapter, trans temp is
+// Toyota-specific (always tried if the profile has it), and fuel economy is
+// worked out here.
+const uint8_t PID_CODE[P_COUNT] = { 0, 0x05, 0x0C, 0x0D, 0, 0x0F, 0x06, 0x07, 0x08, 0x09, 0x11, 0x04,
+                                    0x10, 0, 0, 0 };
 
 // Pages
 enum Page { PAGE_MAIN, PAGE_FUEL, PAGE_CODES, PAGE_MAINT, PAGE_INFO, PAGE_COUNT };
@@ -265,8 +437,13 @@ Page page = PAGE_MAIN;
 // Polling order per page. Trans + coolant are always in the rotation so
 // alarms keep working on every page. RPM appears twice on MAIN so it feels livelier.
 // Speed is in every list so the km count for the oil reminder keeps running.
+// Readings the truck or profile doesn't have (trans on a '97, MAF) are skipped.
+#if HERO_LAYOUT == HERO_COOLANT_VOLTS
+const PidId POLL_MAIN[]  = { P_RPM, P_COOLANT, P_SPEED, P_RPM, P_VOLTS, P_IAT, P_RPM, P_LOAD };
+#else
 const PidId POLL_MAIN[]  = { P_RPM, P_TRANS, P_SPEED, P_RPM, P_COOLANT, P_VOLTS, P_RPM, P_IAT };
-const PidId POLL_FUEL[]  = { P_STFT1, P_STFT2, P_TRANS, P_LTFT1, P_SPEED, P_LTFT2, P_COOLANT, P_TPS, P_LOAD };
+#endif
+const PidId POLL_FUEL[]  = { P_STFT1, P_STFT2, P_TRANS, P_LTFT1, P_SPEED, P_MAF, P_LTFT2, P_COOLANT, P_TPS, P_LOAD, P_MAF };
 const PidId POLL_CODES[] = { P_TRANS, P_SPEED, P_COOLANT, P_RPM, P_SPEED, P_VOLTS };   // also MAINT
 
 uint8_t pollIndex = 0;
@@ -292,7 +469,7 @@ uint32_t nextPendingCheckMs = 0;
 String   codesMsg = "Tap READ with the key ON.";
 bool     clearArmed = false;
 uint32_t clearArmedAt = 0;
-enum PendingAction { PA_NONE, PA_READ, PA_CLEAR, PA_AUTO_PENDING, PA_SCAN };
+enum PendingAction { PA_NONE, PA_READ, PA_CLEAR, PA_AUTO_PENDING, PA_SCAN, PA_PROTO };
 PendingAction pending = PA_NONE;
 
 // Alarms
@@ -368,6 +545,25 @@ int      trCount = 0, trHead = 0;
 int      trendDir = 0;               // -1 falling, 0 steady/unknown, 1 rising
 float    minsToHot = -1, hotTarget = 0;
 
+// Display units (INFO > UNITS, saved). Everything inside stays in C, km/h and metres.
+bool unitF  = USE_FAHRENHEIT;
+bool unitMi = USE_MPH;
+
+// Toyota extended trans temp (TRANS_TOYOTA_EXT): asked for only once the adapter
+// reports an 11-bit CAN protocol; other protocols get mode 01 PID B4 instead.
+bool    protoKnown = false;        // ATDPN asked since this connection
+bool    extTrans   = false;        // use the 21D9 request for trans temp
+uint8_t extStep    = 0;            // 0 idle, 1 header set, 2 request sent, 3 header restored
+int     extGot     = 0;            // result of the 21D9 reply, held until the header is back
+float   extPan = 0, extTc = 0;
+
+// Fuel economy (this trip = since power-on, like the trip max temps)
+double   tripFuelL = 0;            // litres used while MAF and speed were both being read
+double   tripEconM = 0;            // metres driven over the same stretches
+uint32_t lastMafMs = 0;
+float    lastMafGs = 0;
+uint32_t lastMafPollMs = 0;
+
 // Freeze frame (mode 02): what the engine was doing when the stored code set
 struct FreezeFrame { bool valid; String dtc; int rpm, coolant, speed, load; float ltft; };
 FreezeFrame ff = { false, "", -1, -999, -1, -1, -999 };
@@ -392,14 +588,17 @@ String   shownStatus = "";
 // =====================================================================
 //  Helpers
 // =====================================================================
-float cToDisplay(float c) { return USE_FAHRENHEIT ? c * 9.0f / 5.0f + 32.0f : c; }
-const char *tempUnit()    { return USE_FAHRENHEIT ? "F" : "C"; }
+float cToDisplay(float c) { return unitF ? cToF(c) : c; }
+const char *tempUnit()    { return unitF ? "F" : "C"; }
+const char *distUnit()    { return unitMi ? "mi" : "km"; }
 
 const char *unitFor(PidId id) {
   switch (id) {
-    case P_TRANS: case P_COOLANT: case P_IAT: return tempUnit();
+    case P_TRANS: case P_COOLANT: case P_IAT: case P_TRANS2: return tempUnit();
     case P_RPM:   return "rpm";
-    case P_SPEED: return "km/h";
+    case P_SPEED: return unitMi ? "mph" : "km/h";
+    case P_MAF:   return "g/s";
+    case P_ECON: case P_TRIPECON: return unitMi ? "mpg" : "L/100km";
     case P_VOLTS: return "V";
     default:      return "%";
   }
@@ -451,8 +650,12 @@ String formatValue(PidId id) {
   float v = rd[id].value;
   char buf[16];
   switch (id) {
-    case P_TRANS: case P_COOLANT: case P_IAT:
+    case P_TRANS: case P_COOLANT: case P_IAT: case P_TRANS2:
       snprintf(buf, sizeof(buf), "%d", (int)roundf(cToDisplay(v))); break;
+    case P_SPEED:
+      snprintf(buf, sizeof(buf), "%d", (int)roundf(unitMi ? kmToMi(v) : v)); break;
+    case P_ECON: case P_TRIPECON:                  // stored as L/100 km
+      snprintf(buf, sizeof(buf), "%.1f", min(99.9f, unitMi ? l100ToMpg(v) : v)); break;
     case P_VOLTS:
       snprintf(buf, sizeof(buf), "%.1f", v); break;
     case P_STFT1: case P_LTFT1: case P_STFT2: case P_LTFT2:   // -100 shown whole so it fits the card
@@ -633,14 +836,33 @@ void drawNav() {
 const int HERO_Y = 28, HERO_W = 144, HERO_H = 118;
 const int HERO_X[2] = { 12, 164 };
 const int STRIP_X = 12, STRIP_Y = 154, STRIP_W = 296, STRIP_H = 50, STRIP_CELL = 74;
+#if HERO_LAYOUT == HERO_COOLANT_VOLTS
+const PidId MAIN_HERO[2]  = { P_COOLANT, P_VOLTS };              // no trans temp on this truck
+const PidId MAIN_STRIP[4] = { P_RPM, P_SPEED, P_IAT, P_LOAD };
+#elif TRANS_SOURCE == TRANS_TOYOTA_EXT
+const PidId MAIN_HERO[2]  = { P_TRANS, P_COOLANT };
+const PidId MAIN_STRIP[4] = { P_RPM, P_SPEED, P_VOLTS, P_TRANS2 };   // T/C = torque converter
+#else
 const PidId MAIN_HERO[2]  = { P_TRANS, P_COOLANT };
 const PidId MAIN_STRIP[4] = { P_RPM, P_SPEED, P_VOLTS, P_IAT };
+#endif
 const PidId FUEL_HERO[2]  = { P_LTFT1, P_LTFT2 };
 const PidId FUEL_STRIP[4] = { P_STFT1, P_STFT2, P_TPS, P_LOAD };
+// With fuel economy (truck reports MAF): economy in the big cards, trims in the strip
+const PidId ECON_HERO[2]  = { P_ECON, P_TRIPECON };
+const PidId ECON_STRIP[4] = { P_LTFT1, P_LTFT2, P_STFT1, P_STFT2 };
+bool fuelEconShown = false;      // which FUEL layout is on screen
 String heroTopShown[2];          // what each hero's top line shows, to skip redraws
 
-bool isTemp(PidId id) { return id == P_TRANS || id == P_COOLANT || id == P_IAT; }
+bool isTemp(PidId id) { return id == P_TRANS || id == P_COOLANT || id == P_IAT || id == P_TRANS2; }
 bool isPct(PidId id)  { return id >= P_STFT1 && id <= P_LOAD; }
+bool isEcon(PidId id) { return id == P_ECON || id == P_TRIPECON; }
+
+// Labels that depend on the units
+const char *label(PidId id) {
+  if (id == P_ECON) return unitMi ? "MPG" : "L/100 KM";
+  return LABELS[id];
+}
 
 // "MAX 98" for a trip max temperature
 String maxText(float c) {
@@ -674,6 +896,7 @@ void drawHeroBar(int x, int y, PidId id, int level, uint16_t bg) {
   const int W = 116, H = 4;
   uint16_t track = level ? blend565(bg, C_ALARM_TEXT, 4) : C_TRACK;
   uint16_t fill  = level ? C_ALARM_TEXT : C_OK;
+  if (isEcon(id)) return;                    // no gauge bar for fuel economy
   gfx->fillRect(x, y, W, H, track);
   Reading &r = rd[id];
   bool show = r.valid && !r.unsupported;
@@ -685,6 +908,10 @@ void drawHeroBar(int x, int y, PidId id, int level, uint16_t bg) {
       if (len < 0) gfx->fillRect(mid + len, y, -len, H, fill);
     }
     gfx->fillRect(mid, y - 2, 1, H + 4, level ? C_ALARM_TEXT : C_DIM);
+  } else if (show && id == P_VOLTS) {
+    // Display scale only: 10 V empty to 16 V full (charging sits around 14 V)
+    int len = (int)roundf(constrain((r.value - 10.0f) / 6.0f, 0.0f, 1.0f) * W);
+    if (len > 0) gfx->fillRect(x, y, len, H, fill);
   } else if (show) {
     float crit = (id == P_TRANS) ? TRANS_CRIT_C : COOLANT_CRIT_C;
     int len = (int)roundf(constrain((r.value - 40.0f) / (crit - 40.0f), 0.0f, 1.0f) * W);
@@ -698,7 +925,7 @@ void drawHero(int slot, PidId id, bool force) {
   String v = formatValue(id);
 
   // Top line: label (or TRANS's "105C IN ~6 MIN" warning) left, trip max right
-  String left = LABELS[id], right = "";
+  String left = label(id), right = "";
   uint16_t lc = level ? C_ALARM_TEXT : C_DIM, rc = lc;
   int arrow = 0;
   if (id == P_TRANS) {
@@ -714,6 +941,8 @@ void drawHero(int slot, PidId id, bool force) {
   } else if (id == P_COOLANT) {
     right = maxText(tripMaxCoolant);
     if (!level) rc = tripMaxColor(tripMaxCoolant, COOLANT_WARN_C, COOLANT_CRIT_C);
+  } else if (id == P_TRIPECON) {
+    right = String((long)(tripEconM / (unitMi ? 1609.344 : 1000.0))) + (unitMi ? " MI" : " KM");
   }
   String topSig = left + "|" + right + "|" + String(lc) + "|" + String(rc) + "|" + String(arrow);
 
@@ -743,7 +972,8 @@ void drawHero(int slot, PidId id, bool force) {
   if (valCh && cvBegin(x0 + 8, y0 + 30, 130, 56, bg)) {
     const int base = y0 + 82;
     String unit = "";
-    if (r.valid && !r.unsupported) unit = isTemp(id) ? String("\xb0") + tempUnit() : String("%");
+    if (r.valid && !r.unsupported)
+      unit = isTemp(id) ? String("\xb0") + tempUnit() : id == P_VOLTS ? String("V") : isEcon(id) ? String("") : String("%");
     int vw = smoothWidth(FONT_BIG, v.c_str(), 0);
     if (14 + vw + 3 + smoothWidth(FONT_MED, unit.c_str(), 0) > 136) unit = "";   // too wide: drop the unit
     int end = cvText(FONT_BIG, v.c_str(), x0 + 14, base, fg, 0);
@@ -756,7 +986,7 @@ void drawHero(int slot, PidId id, bool force) {
   r.shownLevel = level;
 }
 
-const char *stripLabel(PidId id) { return id == P_SPEED ? "KM/H" : LABELS[id]; }
+const char *stripLabel(PidId id) { return id == P_SPEED ? (unitMi ? "MPH" : "KM/H") : label(id); }
 
 void drawStrip(const PidId *ids, bool force) {
   if (force) {
@@ -853,9 +1083,17 @@ void drawCodesPage() {
   }
 }
 
+// Fuel economy needs MAF: until the scan or the truck says there's none, assume it's there
+bool econAvailable() { return onTruck(P_MAF) && !rd[P_MAF].unsupported; }
+
 void drawPage(bool force) {
   if (page == PAGE_MAIN)       drawGauges(MAIN_HERO, MAIN_STRIP, force);
-  else if (page == PAGE_FUEL)  drawGauges(FUEL_HERO, FUEL_STRIP, force);
+  else if (page == PAGE_FUEL) {
+    bool e = econAvailable();
+    if (e != fuelEconShown) { fuelEconShown = e; force = true; }   // layout changed
+    if (e) drawGauges(ECON_HERO, ECON_STRIP, force);
+    else   drawGauges(FUEL_HERO, FUEL_STRIP, force);
+  }
   else if (page == PAGE_CODES) { if (force) drawCodesPage(); }
   else if (page == PAGE_MAINT) drawMaintPage(force);
   else                         drawInfoPage(force);
@@ -915,10 +1153,14 @@ void splash(const String &line1, const String &line2) {
 // =====================================================================
 // Does a Bluetooth name look like our OBD adapter? Exact match ignoring capitals,
 // so "OBDii" counts but a music transmitter never does.
+// A name in OBD_NAMES ending in * matches any name starting with it.
 bool isObdName(const char *name) {
   if (!name || !name[0]) return false;
-  for (const char *want : OBD_NAMES)
-    if (strcasecmp(name, want) == 0) return true;
+  for (const char *want : OBD_NAMES) {
+    size_t n = strlen(want);
+    if (n && want[n - 1] == '*') { if (strncasecmp(name, want, n - 1) == 0) return true; }
+    else if (strcasecmp(name, want) == 0) return true;
+  }
   return false;
 }
 
@@ -1066,6 +1308,15 @@ void listNearby() {
   }
 }
 
+// Reply buffer, in characters. 128 is ELMduino's default; a 21D9 reply comes in
+// several CAN frames (with "0:", "1:" line markers before it's joined), so the
+// TRANS_TOYOTA_EXT trucks get room to spare.
+#if TRANS_SOURCE == TRANS_TOYOTA_EXT
+const uint16_t ELM_PAYLOAD_LEN = 256;
+#else
+const uint16_t ELM_PAYLOAD_LEN = 128;
+#endif
+
 bool initElm() {
   splash("Adapter found", "Starting OBD link (K-line init can take ~5 s)");
   esp_task_wdt_reset();   // adapter init can block ~60 s worst case
@@ -1073,7 +1324,7 @@ bool initElm() {
   // begin() allocates the reply buffer every time it's called, so it runs once;
   // reconnects only re-run the adapter setup.
   bool ok;
-  if (!elmStarted) { ok = elm.begin(SerialBT, false, 4000, '0'); elmStarted = true; }
+  if (!elmStarted) { ok = elm.begin(SerialBT, false, 4000, '0', ELM_PAYLOAD_LEN); elmStarted = true; }
   else             ok = elm.initializeELM('0');
   if (!ok) {
     splash("Adapter not responding", "Retrying...");
@@ -1086,7 +1337,7 @@ bool initElm() {
 // thermostat verdict, battery at key-on) are kept: they belong to the power-on.
 void resetReadings() {
   for (int i = 0; i < P_COUNT; i++) {
-    rd[i].valid = false;
+    if (i != P_TRIPECON) rd[i].valid = false;   // the trip average belongs to the power-on
     rd[i].unsupported = false;
     rd[i].noData = 0;
     rd[i].oddCount = 0;
@@ -1112,6 +1363,10 @@ void resetReadings() {
   minsToHot = -1;
   lastRestV = NO_TEMP;
   engineRunSince = 0;
+  protoKnown = false;
+  extTrans = false;
+  extStep = 0;
+  lastMafMs = 0;
 }
 
 // =====================================================================
@@ -1137,13 +1392,20 @@ void pickNextPid() {
     PidId id = (slowIdx++ % 2) ? P_LTFT2 : P_LTFT1;
     if (onTruck(id) && !(rd[id].unsupported && millis() - rd[id].lastTryMs < 30000)) { curPid = id; return; }
   }
+  // Fuel economy lane: MAF every 2 s on the other pages, so the trip average
+  // keeps counting wherever the screen is (FUEL asks for it in its own list).
+  if (page != PAGE_FUEL && onTruck(P_MAF) && millis() - lastMafPollMs > 2000) {
+    lastMafPollMs = millis();
+    if (!(rd[P_MAF].unsupported && millis() - rd[P_MAF].lastTryMs < 30000)) { curPid = P_MAF; return; }
+  }
   uint8_t n;
   const PidId *list = pollList(n);
   for (uint8_t tries = 0; tries < n; tries++) {
     pollIndex = (pollIndex + 1) % n;
     PidId id = list[pollIndex];
     // Unsupported PIDs get retried every 30 s in case the ECU just wasn't ready
-    if (!onTruck(id)) continue;   // the scan said this truck doesn't report it
+    if (!onTruck(id)) continue;   // the scan (or the profile) says this truck doesn't report it
+    if (id == P_TRANS && TRANS_SOURCE == TRANS_TOYOTA_EXT && !protoKnown) continue;   // not yet: see PA_PROTO
     if (rd[id].unsupported && millis() - rd[id].lastTryMs < 30000) continue;
     curPid = id;
     return;
@@ -1166,6 +1428,7 @@ void acceptReading(PidId id, float v) {
   if (id == P_SPEED)   addDistance(v);   // in range (0-200) by now
   if (id == P_RPM)     engineRunSince = (v > 500) ? (engineRunSince ? engineRunSince : millis()) : 0;
   if (id == P_VOLTS)   updateBattery(v);
+  if (id == P_MAF)     addFuel(v);
 }
 
 // No usable value this time: break the back-to-back pairs that need two
@@ -1174,6 +1437,7 @@ void breakPairs(PidId id) {
   if (id == P_TRANS)   { prevTrans = NO_TEMP; lastTransMs = 0; }
   if (id == P_COOLANT) prevCoolant = NO_TEMP;
   if (id == P_SPEED)   lastSpeedMs = 0;
+  if (id == P_MAF)     lastMafMs = 0;
 }
 
 // Values expire by age, so a quiet ECU (key off) shows "--" within STALE_MS
@@ -1181,6 +1445,7 @@ void breakPairs(PidId id) {
 void expireReadings() {
   uint32_t now = millis();
   for (int i = 0; i < P_COUNT; i++) {
+    if (i == P_TRIPECON) continue;                // a trip figure, not a live reading
     if (rd[i].valid && now - rd[i].lastGoodMs > STALE_MS) {
       rd[i].valid = false;
       if (i == P_RPM) engineRunSince = 0;
@@ -1191,15 +1456,40 @@ void expireReadings() {
 // One reading at a time, without blocking: send the request, then check for the
 // reply on each loop pass. ELMduino's per-PID helpers aren't used because on a
 // reply without the expected header they hand back the previous reading's value.
+// Trans temp on TRANS_TOYOTA_EXT trucks takes three steps, one per loop pass like
+// any other reading: point the adapter at the engine ECU (ATSH7E0), ask 21D9, then
+// point it back at "all ECUs" (ATSH7DF, the 11-bit CAN default) before anything else
+// is sent. The reply is held until the header is back. Mode 21 only reads.
+// Returns true while the sequence is still going.
+bool extTransStep(int8_t st) {
+  if (extStep == 1) {                                // header set (or not): ask
+    if (st == ELM_SUCCESS) { elm.sendCommand("21D9"); extStep = 2; return true; }
+    extGot = 0;
+  } else if (extStep == 2) {                         // reply in: decode, then restore
+    extGot = (st == ELM_SUCCESS) ? decodeToyotaExt(elm.payload, TOYOTA_EXT_PAN_BYTE, TOYOTA_EXT_TC_BYTE, extPan, extTc)
+           : (st == ELM_NO_DATA) ? -1 : 0;
+    if (st == ELM_SUCCESS) Serial.printf("21D9 reply: %s -> %d\n", elm.payload, extGot);   // for checking the bytes on a new truck
+  } else {                                           // header restored: done
+    if (st != ELM_SUCCESS) Serial.println("ATSH7DF got no OK");
+    extStep = 0;
+    return false;
+  }
+  elm.sendCommand("ATSH7DF");
+  extStep = 3;
+  return true;
+}
+
 void pollStep() {
   if (!queryInFlight) {
     pickNextPid();
-    elm.sendCommand(SPEC[curPid].cmd);
+    if (curPid == P_TRANS && extTrans) { elm.sendCommand("ATSH7E0"); extStep = 1; }
+    else elm.sendCommand(SPEC[curPid].cmd);
     queryInFlight = true;
     return;
   }
   int8_t st = elm.get_response();
   if (st == ELM_GETTING_MSG) return;  // still waiting
+  if (extStep && extTransStep(st)) return;
 
   queryInFlight = false;
   Reading &r = rd[curPid];
@@ -1207,8 +1497,22 @@ void pollStep() {
   bool fromEcu = (curPid != P_VOLTS);   // volts come from the adapter, not the ECU
 
   float v = 0;
-  int got = (st == ELM_SUCCESS) ? decodeReply(SPEC[curPid].fmt, SPEC[curPid].hdr, SPEC[curPid].nBytes, elm.payload, v)
-          : (st == ELM_NO_DATA) ? -1 : 0;
+  int got;
+  if (curPid == P_TRANS && extTrans) {
+    got = extGot > 0 ? 1 : extGot;
+    v = extPan;
+    // The converter temp comes in the same reply. Display only: no published
+    // alarm limits for it, so it never alarms.
+    if (extGot == 2 && extTc >= SPEC[P_TRANS2].lo && extTc <= SPEC[P_TRANS2].hi) {
+      rd[P_TRANS2].value = extTc; rd[P_TRANS2].valid = true; rd[P_TRANS2].lastGoodMs = millis();
+      rd[P_TRANS2].unsupported = false;
+    } else if (extGot == 1) {
+      rd[P_TRANS2].unsupported = true;               // reply too short to hold it
+    }
+  } else {
+    got = (st == ELM_SUCCESS) ? decodeReply(SPEC[curPid].fmt, SPEC[curPid].hdr, SPEC[curPid].nBytes, elm.payload, v)
+        : (st == ELM_NO_DATA) ? -1 : 0;
+  }
 
   if (got == 1) {
     if (curPid == P_SPEED) v *= SPEED_CORRECTION;   // tire-size correction
@@ -1398,11 +1702,14 @@ int oilLevel() {
   return 0;
 }
 
-String fmtKm(long km) {
-  String s = String(km);
+// A distance in the display unit, e.g. "12,345 km" or "7,671 mi"
+String fmtDist(long units) {
+  String s = String(units);
   for (int i = (int)s.length() - 3; i > 0; i -= 3) s = s.substring(0, i) + "," + s.substring(i);
-  return s + " km";
+  return s + " " + distUnit();
 }
+long odoUnits()        { return metresToUnits(odoM, unitMi); }
+double unitMetres()    { return unitMi ? 1609.344 : 1000.0; }
 
 // Header badge for maintenance items that need attention. If several are
 // active they take turns, 3 s each.
@@ -1416,9 +1723,9 @@ void drawMaintBadge() {
   int n = 0;
   int lvl = oilLevel();
   if (lvl == 2)      { items[n] = "OIL DUE"; cols[n++] = C_CRIT; }
-  else if (lvl == 1) { items[n] = "OIL " + String(oilLeftKm()) + " KM"; cols[n++] = C_WARN; }
+  else if (lvl == 1) { items[n] = "OIL " + String(kmToUnits(oilLeftKm(), unitMi)) + (unitMi ? " MI" : " KM"); cols[n++] = C_WARN; }
   if (thermo == TH_CHECK)                  { items[n] = "THERMOSTAT?"; cols[n++] = C_WARN; }
-  if (heatSec / 60 >= TRANS_HEAT_LIMIT_MIN) { items[n] = "TRANS FLUID"; cols[n++] = C_WARN; }
+  if (TRANS_SOURCE != TRANS_NONE && heatSec / 60 >= TRANS_HEAT_LIMIT_MIN) { items[n] = "TRANS FLUID"; cols[n++] = C_WARN; }
   if (ftFlag[0] || ftFlag[1])               { items[n] = "FUEL TRIM";   cols[n++] = C_WARN; }
   if (pendCount > 0)                        { items[n] = "PENDING CODE"; cols[n++] = C_WARN; }
   if (keyOnV != NO_TEMP && keyOnV < BATT_WEAK_V) { items[n] = "BATTERY WEAK"; cols[n++] = C_WARN; }
@@ -1448,6 +1755,8 @@ void loadMaint() {
   heatSec = savedHeatSec = prefs.getUInt("heatS", 0);
   dimMode = (DimMode)constrain(prefs.getUChar("dimMode", DIM_AUTO), 0, 2);
   ledMode = (LedMode)constrain(prefs.getUChar("ledMode", LED_STATUS), 0, 2);
+  unitF  = prefs.getBool("unitF", USE_FAHRENHEIT);    // first power-on: the build's defaults
+  unitMi = prefs.getBool("unitMi", USE_MPH);
   if (prefs.getBytesLength("pidMask") == sizeof(pidMask)) {
     prefs.getBytes("pidMask", pidMask, sizeof(pidMask));
     scanned = true;
@@ -1460,8 +1769,9 @@ void saveOdo() {
   prefs.putUInt("odoM", savedOdoM);
 }
 
-void setOdoKm(long km)   { odoM = km * 1000.0; odoKnown = true; saveOdo(); }
-void setOilAtKm(long km) { oilAtM = (uint32_t)(km * 1000); prefs.putUInt("oilAtM", oilAtM); }
+// Saved as whole metres, rounded (a typed mile isn't a whole number of metres)
+void setOdoM(double m)   { odoM = round(m); odoKnown = true; saveOdo(); }
+void setOilAtM(double m) { oilAtM = (uint32_t)lround(m); prefs.putUInt("oilAtM", oilAtM); }
 
 // Distance from two back-to-back speed readings: average speed x time between them.
 // Gaps over 5 s (reading codes, link dropped) are skipped, so the count errs low.
@@ -1475,6 +1785,33 @@ void addDistance(float kph) {
   }
   lastSpeedMs = now;
   lastSpeedKph = kph;
+}
+
+// Fuel used = MAF over time, from two back-to-back MAF readings (gaps over 10 s are
+// skipped). Distance for the trip average is counted over exactly the same stretches,
+// so the two always match. Instant economy needs a fresh speed of at least 5 km/h.
+void addFuel(float mafGs) {
+  uint32_t now = millis();
+  bool speedFresh = rd[P_SPEED].valid && now - rd[P_SPEED].lastGoodMs <= 5000;
+  if (lastMafMs && now - lastMafMs <= 10000 && speedFresh) {
+    double h = (now - lastMafMs) / 3600000.0;
+    tripFuelL += fuelRateLph((mafGs + lastMafGs) / 2) * h;
+    tripEconM += rd[P_SPEED].value * 1000.0 * h;
+    if (tripEconM >= 500) {                           // 0.5 km before the average means much
+      rd[P_TRIPECON].value = tripFuelL / (tripEconM / 1000.0) * 100.0;
+      rd[P_TRIPECON].valid = true;
+      rd[P_TRIPECON].lastGoodMs = now;
+    }
+  }
+  lastMafMs = now;
+  lastMafGs = mafGs;
+  if (speedFresh && rd[P_SPEED].value >= 5) {
+    rd[P_ECON].value = lPer100(fuelRateLph(mafGs), rd[P_SPEED].value);
+    rd[P_ECON].valid = true;
+    rd[P_ECON].lastGoodMs = now;
+  } else {
+    rd[P_ECON].valid = false;                         // stopped or crawling: "--"
+  }
 }
 
 // Trans heat: time between two back-to-back readings that are both >= TRANS_HOT_C.
@@ -1554,12 +1891,13 @@ void maintRow(int y, const String &label, const String &val, uint16_t vc) {
 String oilText(uint16_t &c) {
   int lvl = oilLevel();
   if (lvl < 0)  { c = C_DIM; return odoKnown ? "set last oil" : "set odometer"; }
-  if (lvl == 2) { c = C_CRIT; return "overdue " + fmtKm(-oilLeftKm()); }
+  if (lvl == 2) { c = C_CRIT; return "overdue " + fmtDist(kmToUnits(-oilLeftKm(), unitMi)); }
   c = lvl ? C_WARN : C_OK;
-  return "due in " + fmtKm(oilLeftKm());
+  return "due in " + fmtDist(kmToUnits(oilLeftKm(), unitMi));
 }
 
 String heatText(uint16_t &c) {
+  if (TRANS_SOURCE == TRANS_NONE) { c = C_DIM; return "no trans temp"; }
   long m = heatSec / 60;
   c = (m >= TRANS_HEAT_LIMIT_MIN) ? C_WARN : C_TEXT;
   return String(m) + " / " + String(TRANS_HEAT_LIMIT_MIN) + " min";
@@ -1604,15 +1942,15 @@ void keyRect(int k, int &x, int &y, int &w, int &h) {
 
 void drawKeypadEntry() {
   gfx->fillRect(0, 40, SCREEN_W, 32, C_BG);
-  String s = kpEntry.length() ? fmtKm(kpEntry.toInt()) : String("_ km");
+  String s = kpEntry.length() ? fmtDist(kpEntry.toInt()) : String("_ ") + distUnit();
   drawCentered(s, SCREEN_W / 2, 44, 3, C_TEXT, C_BG);
 }
 
 void drawKeypad() {
   int top = HEADER_H + 4, bottom = SCREEN_H - NAV_H - 4;
   gfx->fillRect(0, top, SCREEN_W, bottom - top, C_BG);
-  drawCentered(keypad == KP_ODO ? "Enter the odometer reading (km)"
-                                : "Odometer at the last oil change (km)",
+  drawCentered(String(keypad == KP_ODO ? "Enter the odometer reading (" : "Odometer at the last oil change (")
+                 + (unitMi ? "miles)" : "km)"),
                SCREEN_W / 2, top + 4, 1, C_DIM, C_BG);
   drawKeypadEntry();
   for (int k = 0; k < 13; k++) {
@@ -1631,8 +1969,8 @@ void drawMaintPage(bool force) {
   lastCheckMs = millis();
 
   uint16_t oc, hc, tc, fc;
-  String odoS  = odoKnown ? fmtKm(odoKm()) : String("not set");
-  String lastS = (oilAtM != UNSET) ? fmtKm(oilAtM / 1000) : String("not set");
+  String odoS  = odoKnown ? fmtDist(odoUnits()) : String("not set");
+  String lastS = (oilAtM != UNSET) ? fmtDist(metresToUnits(oilAtM, unitMi)) : String("not set");
   String oilS  = oilText(oc), heatS = heatText(hc), thS = thermoText(tc), ftS = trimText(fc);
 
   // Redraw only when something shown has changed
@@ -1660,7 +1998,7 @@ void drawMaintPage(bool force) {
     gfx->print("Tap CONFIRM within 5 s to log it.");
   } else {
     gfx->setTextColor(C_DIM, C_BG);
-    gfx->print(maintMsg.length() ? maintMsg : String("Km and heat count only while the dash is on."));
+    gfx->print(maintMsg.length() ? maintMsg : String(unitMi ? "Miles" : "Km") + " and heat count only while the dash is on.");
   }
 
   const char *labels[MB_N] = { "SET ODOMETER", "SET LAST OIL", "OIL CHANGED", "ATF CHANGED" };
@@ -1689,16 +2027,16 @@ void keypadTap(int x, int y) {
       drawKeypadEntry();
     } else {                                        // CANCEL or OK
       if (k == 12 && kpEntry.length()) {
-        long km = kpEntry.toInt();
+        double m = kpEntry.toInt() * unitMetres();   // typed in km or miles, kept in metres
         if (keypad == KP_ODO) {
-          setOdoKm(km);
-          maintMsg = (oilAtM != UNSET && (uint32_t)(km * 1000) < oilAtM)
+          setOdoM(m);
+          maintMsg = (oilAtM != UNSET && (uint32_t)lround(m) < oilAtM)
                        ? "Saved. It's below the last oil change - check."
                        : "Odometer saved.";
-        } else if (odoKnown && km > odoKm()) {
+        } else if (odoKnown && kpEntry.toInt() > odoUnits()) {
           maintMsg = "Not saved: that's past the current odometer.";
         } else {
-          setOilAtKm(km);
+          setOilAtM(m);
           maintMsg = "Last oil change saved.";
         }
       }
@@ -1730,8 +2068,8 @@ void maintTap(int x, int y) {
   } else {
     armed = -1;
     if (b == 2) {
-      setOilAtKm(odoKm());
-      maintMsg = "Oil change logged at " + fmtKm(odoKm()) + ".";
+      setOilAtM(unitMi ? odoM : odoKm() * 1000.0);   // km: whole km, as always
+      maintMsg = "Oil change logged at " + fmtDist(odoUnits()) + ".";
     } else {
       heatSec = 0;
       heatMsPending = 0;
@@ -1796,12 +2134,69 @@ int decodeReply(uint8_t fmt, const char *hdr, int nBytes, const char *payload, f
     case F_TRANS: if (b[0] == 0) return -1; v = b[0] - 40.0f; break;
     case F_TEMP:  v = b[0] - 40.0f; break;
     case F_RPM:   v = ((b[0] << 8) | b[1]) / 4.0f; break;
+    case F_MAF:   v = ((b[0] << 8) | b[1]) / 100.0f; break;
     case F_TRIM:  v = (b[0] - 128) * 100.0f / 128.0f; break;
     case F_PCT:   v = b[0] * 100.0f / 255.0f; break;
     default:      v = b[0]; break;
   }
   return 1;
 }
+
+// Toyota extended trans temp reply to 21D9 (TRANS_TOYOTA_EXT). Data bytes counted
+// from 0 after the "61D9" echo (Torque Pro's A = 0, E = 4). Each sensor is a 16-bit
+// value. The owner-published Torque formula is F = (value * 7/100 - 400) / 10, which
+// is C = value * 7/1800 - 40 (a one-source variant, value/256 - 40, reads up to
+// 0.9 C higher at 160 C). Returns 2 with pan and converter, 1 with the pan
+// only (short reply), 0 for junk, -1 for no data (all-zero pan).
+int decodeToyotaExt(const char *payload, int panByte, int tcByte, float &pan, float &tc) {
+  uint8_t b[16];
+  int need = (panByte > tcByte ? panByte : tcByte) + 2;
+  int haveTc = 1;
+  if (need > 16 || !hexAfter(payload, "61D9", need, b)) {
+    need = panByte + 2;
+    haveTc = 0;
+    if (need > 16 || !hexAfter(payload, "61D9", need, b)) return 0;
+  }
+  uint16_t p = (b[panByte] << 8) | b[panByte + 1];
+  if (p == 0) return -1;
+  pan = p * 7.0f / 1800.0f - 40.0f;
+  if (!haveTc) return 1;
+  uint16_t q = (b[tcByte] << 8) | b[tcByte + 1];
+  if (q == 0) return 1;
+  tc = q * 7.0f / 1800.0f - 40.0f;
+  return 2;
+}
+
+// Does the adapter's protocol number (ATDPN reply, "A6" when found automatically)
+// mean 11-bit CAN? 6 = 500 kbaud, 8 = 250 kbaud. The 7E0/7DF headers are 11-bit IDs.
+bool isCan11(const char *dpn) {
+  const char *p = dpn;
+  if (*p == 'A' || *p == 'a') p++;
+  return (p[0] == '6' || p[0] == '8') && p[1] == '\0';
+}
+
+// Units. 1 mile = 1.609344 km exactly; F = C x 9/5 + 32.
+float cToF(float c)     { return c * 9.0f / 5.0f + 32.0f; }
+float kmToMi(float km)  { return km / 1.609344f; }
+// Whole display units from metres, truncated like the km figure always was. Miles
+// allow half a metre, because typed miles are saved rounded to the nearest metre.
+long metresToUnits(double m, bool miles) { return miles ? (long)floor((m + 0.5) / 1609.344) : (long)(m / 1000.0); }
+// A whole number of km in display units, rounded (oil distance left; can be negative)
+long kmToUnits(long km, bool miles) { return miles ? lround(km / 1.609344) : km; }
+
+// Fuel economy constants. Petrol engines in closed loop run at the stoichiometric
+// air:fuel ratio, 14.7 g of air per g of fuel. Fuel density 739.3 g/L is 6.17 lb per
+// US gallon, the figure commonly used for mpg-from-MAF maths. Both make it an
+// estimate: under heavy load or a cold start the engine runs richer than 14.7
+// (reads a little low), and E10 petrol burns slightly more than this assumes.
+const float AFR_PETROL   = 14.7f;
+const float FUEL_G_PER_L = 739.3f;
+// Litres per hour from MAF in g/s
+float fuelRateLph(float mafGs) { return mafGs / AFR_PETROL / FUEL_G_PER_L * 3600.0f; }
+// L/100 km from litres per hour and km/h; -1 when not moving
+float lPer100(float lph, float kmh) { return kmh > 0 ? lph / kmh * 100.0f : -1; }
+// US mpg from L/100 km: 235.215 = 100 x 3.785411784 L per US gallon / 1.609344 km per mile
+float l100ToMpg(float l100) { return l100 > 0 ? 235.215f / l100 : 0; }
 
 // Least-squares slope of v over t (ms), in units per minute. Needs n >= 2.
 float slopePerMin(const uint32_t *t, const float *v, int n) {
@@ -1903,7 +2298,7 @@ String ffLine() {
   String s = "";
   if (ff.rpm >= 0)       s += String(ff.rpm) + " rpm  ";
   if (ff.coolant > -999) s += String((int)roundf(cToDisplay(ff.coolant))) + " " + tempUnit() + "  ";
-  if (ff.speed >= 0)     s += String(ff.speed) + " km/h  ";
+  if (ff.speed >= 0)     s += String(unitMi ? (int)roundf(kmToMi(ff.speed)) : ff.speed) + (unitMi ? " mph  " : " km/h  ");
   if (ff.load >= 0)      s += "load " + String(ff.load) + "%  ";
   if (ff.ltft > -999)    s += "LTFT " + String(ff.ltft > 0 ? "+" : "") + String((int)roundf(ff.ltft)) + "%";
   s.trim();
@@ -1943,9 +2338,28 @@ String battText(uint16_t &c) {
 // =====================================================================
 // Coolant, RPM and speed are always polled whatever the scan says: every OBD-II
 // truck has them, and the alarms, battery check and km count depend on them.
+// The vehicle profile decides trans temp; FUEL_ECONOMY false turns MAF off.
 bool onTruck(PidId id) {
   if (id == P_COOLANT || id == P_RPM || id == P_SPEED) return true;
+  if (id == P_TRANS)  return TRANS_SOURCE != TRANS_NONE;
+  if (id == P_TRANS2) return TRANS_SOURCE == TRANS_TOYOTA_EXT && (!protoKnown || extTrans);
+  if (id == P_MAF || id == P_ECON || id == P_TRIPECON) {
+    if (!FUEL_ECONOMY) return false;
+    id = P_MAF;
+  }
   return !scanned || maskHasPid(pidMask, PID_CODE[id]);
+}
+
+// Which protocol did the adapter find? Asked once per connection, after the ECU
+// first answers, so it's known (with the key off at connect, it isn't yet).
+// TRANS_TOYOTA_EXT trucks on 11-bit CAN use 21D9; anything else gets mode 01 PID B4.
+void doProtoCheck() {
+  esp_task_wdt_reset();
+  bool ok = elm.sendCommand_Blocking("ATDPN") == ELM_SUCCESS;
+  extTrans = ok && isCan11(elm.payload);
+  protoKnown = true;
+  Serial.printf("Protocol %s: trans temp via %s\n", ok ? elm.payload : "?", extTrans ? "21D9" : "01B4");
+  if (!extTrans) { rd[P_TRANS2].unsupported = true; rd[P_TRANS2].valid = false; }
 }
 
 void doScan() {
@@ -1980,7 +2394,7 @@ String scanSummary(int &have, int &total) {
   have = total = 0;
   String missing = "";
   for (int i = 0; i < P_COUNT; i++) {
-    if (PID_CODE[i] == 0) continue;
+    if (PID_CODE[i] == 0 || i == P_MAF) continue;   // MAF gets its own note
     total++;
     if (maskHasPid(pidMask, PID_CODE[i])) have++;
     else missing += (missing.length() ? ", " : "") + String(LABELS[i]);
@@ -2005,7 +2419,8 @@ void drawInfoPage(bool force) {
   String sum  = scanned ? scanSummary(have, total) : String("");
   String rep  = scanned ? String(have) + " of " + String(total) : String("not scanned");
 
-  String sig = batt + "|" + chg + "|" + scr + "|" + ldr + "|" + rep + "|" + infoMsg;
+  String units = String(unitF ? "F" : "C") + ", " + (unitMi ? "MPH" : "KM/H");
+  String sig = batt + "|" + chg + "|" + scr + "|" + ldr + "|" + rep + "|" + infoMsg + "|" + units;
   if (!force && sig == shownInfoSig) return;
   shownInfoSig = sig;
   lastInfoDraw = millis();
@@ -2019,26 +2434,32 @@ void drawInfoPage(bool force) {
   maintRow(top + 84,  "SPEED CORRECTION",    spd,  C_TEXT);
   maintRow(top + 104, "TRUCK REPORTS",       rep,  C_TEXT);
 
-  int by = bottom - 36, bw = (SCREEN_W - 16) / 3;
+  int by = bottom - 36, bw = (SCREEN_W - 20) / 4;
   gfx->setTextSize(1);
   gfx->setCursor(8, by - 14);
   gfx->setTextColor(C_DIM, C_BG);
   gfx->print(infoMsg.length() ? infoMsg : (scanned ? sum : String("Battery: wait ~20 s at key-on before starting.")));
 
-  gfx->fillRoundRect(4, by, bw, 36, BUTTON_RADIUS, C_NAV);
-  drawCentered("SCREEN MODE", 4 + bw / 2, by + 9, 1, C_TEXT, C_NAV);
-  drawCentered(scr.startsWith("AUTO") ? String("AUTO") : scr, 4 + bw / 2, by + 21, 1, C_DIM, C_NAV);
-  gfx->fillRoundRect(8 + bw, by, bw, 36, BUTTON_RADIUS, C_NAV);
-  drawCentered("LED MODE", 8 + bw + bw / 2, by + 9, 1, C_TEXT, C_NAV);
-  drawCentered(LED_MODE_NAMES[ledMode], 8 + bw + bw / 2, by + 21, 1, C_DIM, C_NAV);
-  gfx->fillRoundRect(12 + 2 * bw, by, bw, 36, BUTTON_RADIUS, C_NAV_ON);
-  drawCentered("SCAN TRUCK", 12 + 2 * bw + bw / 2, by + 14, 1, C_TEXT, C_NAV_ON);
+  // Four buttons: SCREEN MODE, LED MODE, UNITS (each shows its setting), SCAN TRUCK
+  const char *btn[4] = { "SCREEN MODE", "LED MODE", "UNITS", "SCAN TRUCK" };
+  String sub[4] = { scr.startsWith("AUTO") ? String("AUTO") : scr, String(LED_MODE_NAMES[ledMode]), units, "" };
+  for (int i = 0; i < 4; i++) {
+    int x = 4 + i * (bw + 4);
+    uint16_t bg = (i == 3) ? C_NAV_ON : C_NAV;
+    gfx->fillRoundRect(x, by, bw, 36, BUTTON_RADIUS, bg);
+    if (sub[i].length()) {
+      drawCentered(btn[i], x + bw / 2, by + 9, 1, C_TEXT, bg);
+      drawCentered(sub[i], x + bw / 2, by + 21, 1, C_DIM, bg);
+    } else {
+      drawCentered(btn[i], x + bw / 2, by + 14, 1, C_TEXT, bg);
+    }
+  }
 }
 
 void infoTap(int x, int y) {
   int by = SCREEN_H - NAV_H - 4 - 36;
   if (y < by - BTN_TOUCH_PAD) return;
-  int b = constrain(x / (SCREEN_W / 3), 0, 2);
+  int b = constrain(x / (SCREEN_W / 4), 0, 3);
   if (b == 0) {
     dimMode = (DimMode)((dimMode + 1) % 3);       // AUTO -> DAY -> NIGHT
     prefs.putUChar("dimMode", dimMode);
@@ -2047,6 +2468,18 @@ void infoTap(int x, int y) {
     ledMode = (LedMode)((ledMode + 1) % 3);       // STATUS -> RAINBOW -> OFF
     prefs.putUChar("ledMode", ledMode);
     infoMsg = "Back light: " + String(LED_MODE_NAMES[ledMode]) + " (alarms still show)";
+  } else if (b == 2) {
+    // C + km/h -> F + mph -> F + km/h -> C + mph -> back. Alarms don't change.
+    int u = (unitF ? 1 : 0) + (unitMi ? 2 : 0);              // 0 C km, 1 F km, 2 C mi, 3 F mi
+    const int NEXT[4] = { 3, 2, 0, 1 };
+    u = NEXT[u];
+    unitF = u & 1;
+    unitMi = u & 2;
+    prefs.putBool("unitF", unitF);
+    prefs.putBool("unitMi", unitMi);
+    infoMsg = String("Units: ") + (unitF ? "F" : "C") + " and " + (unitMi ? "mph, miles" : "km/h, km");
+    for (int i = 0; i < P_COUNT; i++) rd[i].shownText = "";   // redraw every number in the new units
+    shownBadge = "-";
   } else {
     pending = PA_SCAN;
     infoMsg = "Scan starting...";
@@ -2710,6 +3143,7 @@ void setup() {
 
   loadMaint();
   resetReadings();
+  Serial.printf("Vehicle profile: %s\n", PROFILE_NAME);
   if (recoveredFromFreeze) {
     Serial.printf("Restarted after a fault (reset reason %d)\n", (int)why);
     splash("Restarted after a freeze", "Readings since then are fresh. Trip max was reset.");
@@ -2816,6 +3250,9 @@ void loop() {
     scanTried = true;
   }
 
+  // TRANS_TOYOTA_EXT: which protocol did the adapter find? (decides 21D9 or B4)
+  if (pending == PA_NONE && ecuSeen && TRANS_SOURCE == TRANS_TOYOTA_EXT && !protoKnown) pending = PA_PROTO;
+
   // Background pending-code check (only once the ECU is answering)
   if (pending == PA_NONE && ecuSeen && (int32_t)(millis() - nextPendingCheckMs) >= 0) {
     pending = PA_AUTO_PENDING;
@@ -2830,6 +3267,7 @@ void loop() {
     if (a == PA_CLEAR) doClearCodes();
     if (a == PA_AUTO_PENDING) doAutoPending();
     if (a == PA_SCAN) doScan();
+    if (a == PA_PROTO) doProtoCheck();
   } else {
     pollStep();
   }
