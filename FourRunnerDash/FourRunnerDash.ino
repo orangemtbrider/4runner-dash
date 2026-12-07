@@ -15,7 +15,7 @@
 
   Board settings (Tools menu)
     - Board:            ESP32 Dev Module
-    - Partition Scheme: Huge APP (3MB No OTA/1MB SPIFFS)   <-- required, Bluetooth is big
+    - Partition Scheme: No FS 4MB (2MB APP x2)   <-- required: Bluetooth is big, and two slots allow updates
 
   Pages (tap the bottom bar to switch)
     MAIN  : Trans temp (or volts, if the truck has none), coolant, RPM, speed, volts, intake air temp

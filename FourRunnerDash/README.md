@@ -58,7 +58,7 @@ Only the '99 4Runner automatic has been tested on a real truck. The GX470 and 4t
 3. Open `FourRunnerDash.ino`.
 4. Under **Tools**, set:
    - **Board:** ESP32 Dev Module
-   - **Partition Scheme:** **Huge APP (3MB No OTA/1MB SPIFFS)**. This is required: Bluetooth makes the program too big for the default.
+   - **Partition Scheme:** **No FS 4MB (2MB APP x2)**. This is required: Bluetooth makes the program too big for the default, and the two app slots leave room for firmware updates. (Older guides said Huge APP; that still works but has no update slot.)
    - **Upload Speed:** **460800**. The default 921600 fails on this board.
    - **Port:** the board's USB port (shows as `usbserial`)
 5. If it isn't a '99–'02 4Runner automatic, set up `local_config.h` first (see **Pick your truck** above).
@@ -91,7 +91,7 @@ If it always matches coolant, or shows **N/A**, your ECU isn't reporting it. A m
 
 | Problem | Fix |
 |---|---|
-| Upload fails: "sketch too big" | Set Partition Scheme to **Huge APP** |
+| Upload fails: "sketch too big" | Set Partition Scheme to **No FS 4MB (2MB APP x2)** |
 | White or blank screen | Check the board is an ESP32-2432S028R (ILI9341). Re-upload. |
 | Colours look like a photo negative | Set `DISPLAY_INVERT` to `true` |
 | Screen upside down | Set `DISPLAY_ROTATION` to `3` |

@@ -70,7 +70,7 @@ Put your settings **above** the `#include "profiles/..."` line. Every setting is
 1. Plug the board in by its **micro-USB** port. On the two-USB board, the USB-C port won't work with a USB-C-to-USB-C cable.
 2. Under **Tools**, set:
    - **Board:** ESP32 Dev Module
-   - **Partition Scheme:** **Huge APP (3MB No OTA/1MB SPIFFS)**. Required: Bluetooth makes the program too big for the default.
+   - **Partition Scheme:** **No FS 4MB (2MB APP x2)**. Required: Bluetooth makes the program too big for the default, and the two app slots leave room for firmware updates.
    - **Upload Speed:** **460800**. The default 921600 fails on this board.
    - **Port:** the one that shows as `usbserial` (Mac) or `COM` (Windows)
 3. Click **Upload** (→). If it sits at "Connecting...", hold the **BOOT** button on the back of the board until it starts.
@@ -104,7 +104,7 @@ On a cold start trans temp should lag behind coolant. In traffic or towing it sh
 
 | Problem | Fix |
 |---|---|
-| "Sketch too big" when uploading | Set Partition Scheme to **Huge APP** |
+| "Sketch too big" when uploading | Set Partition Scheme to **No FS 4MB (2MB APP x2)** |
 | "Two vehicle profiles picked" | Keep only one `#include "profiles/..."` line in `local_config.h` |
 | "... redefined" warning about a setting | Move that setting above the `#include "profiles/..."` line |
 | Colours look like a photo negative | Flip `BOARD_TWO_USB` (or `DISPLAY_INVERT`) |

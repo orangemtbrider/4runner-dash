@@ -42,7 +42,7 @@ cat > "$B/FourRunnerDash/local_config.h" <<EOF
 #define BOOT_ANIMATION false
 #include "profiles/$PROFILE.h"
 EOF
-~/.arduino-fourrunner/acli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app --preprocess "$B/FourRunnerDash" \
+~/.arduino-fourrunner/acli compile --fqbn esp32:esp32:esp32:PartitionScheme=no_fs --preprocess "$B/FourRunnerDash" \
   | grep -v '^#line' > "$B/sketch.cpp"
 cp "$HERE/stress.cpp" "$B/"
 "${CXX[@]}" "${SAN[@]}" "${INC[@]}" -I "$B/FourRunnerDash" -I "$B" -DPROFILE_NAME_SHORT="\"$PROFILE\"" -c "$B/stress.cpp" -o "$B/stress.o"
