@@ -46,6 +46,7 @@ class String {
   int indexOf(const String &x) const { size_t p = s.find(x.s); return p == std::string::npos ? -1 : (int)p; }
   bool startsWith(const String &x) const { return s.compare(0, x.s.size(), x.s) == 0; }
   bool equals(const String &x) const { return s == x.s; }
+  bool equalsIgnoreCase(const String &x) const { return strcasecmp(s.c_str(), x.s.c_str()) == 0; }
   String &operator+=(const String &x) { s += x.s; return *this; }
   String &operator+=(const char *x) { s += x; return *this; }
   String &operator+=(char c) { s += c; return *this; }

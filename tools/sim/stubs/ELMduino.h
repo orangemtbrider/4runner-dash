@@ -14,7 +14,7 @@
 struct ELM327 {
   char payload[64] = {0};
   int8_t nb_rx_state = ELM_GETTING_MSG;
-  bool begin(Print &, bool = false, uint16_t = 1000, char = '0') { return false; }
+  bool begin(Print &, bool = false, uint16_t = 1000, char = '0', uint16_t = 128) { return false; }
   bool initializeELM(char = '0') { return false; }
   void sendCommand(const char *) {}
   int8_t sendCommand_Blocking(const char *) { return ELM_NO_RESPONSE; }
