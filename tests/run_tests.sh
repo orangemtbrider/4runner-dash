@@ -24,3 +24,11 @@ done
 cp "$HERE/test_dash_logic.cpp" "$HERE/../FourRunnerDash/font_smooth.h" "$BUILD/"
 c++ -std=c++17 -Wall -o "$BUILD/test" "$BUILD/test_dash_logic.cpp"
 "$BUILD/test"
+
+# Wired link: allowlist, refusals, AT replies. Every hex request string in the sketch
+# (quoted, starting 01-0F or 20-2F: OBD modes and Toyota's 21) must pass the allowlist.
+W="$HERE/../FourRunnerDash/src/wired"
+grep -oE '"(0[1-9A-F]|2[0-9A-F])[0-9A-F]{0,12}"' "$SKETCH" | sort -u | sed 's/$/,/' > "$BUILD/dash_requests.inc"
+c++ -std=c++17 -Wall -DHAKARI_HOST -I "$HERE/../tools/stress/stubs" -I "$W" -I "$BUILD" \
+  -o "$BUILD/test_wired" "$HERE/test_wired.cpp" "$W/kline.cpp" "$W/can_isotp.cpp" "$W/wired_elm.cpp"
+"$BUILD/test_wired"
