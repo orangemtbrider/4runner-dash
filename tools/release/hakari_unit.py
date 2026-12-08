@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Per-unit update keys and firmware images for the Hakari update page.
+
+Each sold dash gets:
+  - a unit ID (6 letters/digits, not secret, shown on INFO and sent over USB),
+  - an update key (16 letters/digits, printed on the card in the box),
+  - a firmware image built from that order's own local_config.h (profile, boot
+    screen...), published on the site in a folder named after a hash of the key.
+
+The key itself never goes on the site. The update page hashes what the buyer
+types and looks for that folder. Keys live only in the private units folder.
+
+Usage (units: --units / HAKARI_UNITS, default ~/.hakari/units; site output:
+--site-units / HAKARI_SITE_UNITS, the site's units-out folder):
+  hakari_unit.py new <order>            make a unit ID + key for an order
+  hakari_unit.py build <order>          compile that order's image, publish it
+  hakari_unit.py card <order>           printable card with the key and a QR code
+  hakari_unit.py rotate <order>         new key (old one stops working), rebuilds
+  hakari_unit.py list                   orders, unit IDs, versions (no keys)
+  hakari_unit.py check                  is a key well formed? which folder? (asks for it)
+
+Keys are never printed: they appear only on the card (card.html) and in unit.json.
+
+Per-order inputs go in <units>/<order>/sketch-extra/: local_config.h (required)
+plus any other file the sketch needs for that dash (e.g. boot_video_data.h).
+Standard library only.
+"""
+import argparse, datetime, getpass, hashlib, json, os, re, secrets, shutil, subprocess, sys, tempfile
+
+ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"     # Crockford base32: no I, L, O, U
+KEY_BODY = 15                                    # 15 random chars = 75 bits, + 1 check char
+HASH_PREFIX = "hakari-unit-v1|"                  # must match site/src/static/js/update.js
+FOLDER_HEX = 32                                  # 128-bit folder name
+FQBN = "esp32:esp32:esp32:PartitionScheme=no_fs"
+ACLI = os.path.expanduser("~/.arduino-fourrunner/acli")
+SITE = "https://hakari-gauge.netlify.app"
+ORDER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+# Flash layout written by the update page (ESP32, Arduino core 3.x). Never a full
+# erase: NVS at 0x9000-0xDFFF (odometer, oil, adapter, units) is left alone.
+PARTS = [("bootloader", 0x1000, "FourRunnerDash.ino.bootloader.bin"),
+         ("partitions", 0x8000, "FourRunnerDash.ino.partitions.bin"),
+         ("boot_app0", 0xE000, "boot_app0.bin"),
+         ("app", 0x10000, "FourRunnerDash.ino.bin")]
+APP_SLOT = 2031616                                # no_fs app slot
+
+
+# ------------------------------------------------------------------ keys
+def _check_char(body):
+    s = sum((i + 1) * ALPHABET.index(c) for i, c in enumerate(body)) % 31
+    return ALPHABET[s]
+
+def new_key():
+    body = "".join(secrets.choice(ALPHABET) for _ in range(KEY_BODY))
+    return body + _check_char(body)
+
+def normalize(text):
+    """What the buyer typed -> 16 canonical chars, or None. Forgiving on case,
+    spaces, dashes and the look-alikes O->0, I/L->1."""
+    t = re.sub(r"[\s\-_.]", "", text.upper()).replace("O", "0").replace("I", "1").replace("L", "1")
+    if len(t) != KEY_BODY + 1 or any(c not in ALPHABET for c in t):
+        return None
+    return t if _check_char(t[:KEY_BODY]) == t[KEY_BODY] else None
+
+def pretty(key):
+    return "-".join(key[i:i + 4] for i in range(0, 16, 4))
+
+def folder_for(key):
+    return hashlib.sha256((HASH_PREFIX + key).encode()).hexdigest()[:FOLDER_HEX]
+
+def new_unit_id(taken):
+    while True:
+        u = "".join(secrets.choice(ALPHABET) for _ in range(6))
+        if u not in taken:
+            return u
+
+
+# ------------------------------------------------------------------ registry
+def paths(a):
+    # Default: ~/.hakari/units (keys stay on the Mac's encrypted disk, outside
+    # iCloud and git). The site build reads the same place for its key audit.
+    units = a.units or os.environ.get("HAKARI_UNITS") or os.path.expanduser("~/.hakari/units")
+    site = a.site_units or os.environ.get("HAKARI_SITE_UNITS")
+    if not site:
+        sys.exit("Set --site-units or HAKARI_SITE_UNITS (the site's units-out folder).")
+    return units, site
+
+def order_dir(units, order):
+    if not ORDER_RE.fullmatch(order):
+        sys.exit("Order names: lower-case letters, digits and dashes (no customer surnames needed).")
+    return os.path.join(units, order)
+
+def load(units, order):
+    p = os.path.join(order_dir(units, order), "unit.json")
+    if not os.path.exists(p):
+        sys.exit(f"No unit for '{order}'. Run: new {order}")
+    with open(p) as f:
+        return json.load(f)
+
+def private_dir(d):
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+
+def private_write(path, data):
+    """Write a file only this user can read (0600 from the moment it exists)."""
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+def save(units, order, rec):
+    private_dir(units)
+    d = order_dir(units, order)
+    private_dir(d)
+    private_write(os.path.join(d, "unit.json"), json.dumps(rec, indent=2))
+
+def all_units(units):
+    out = []
+    if os.path.isdir(units):
+        for o in sorted(os.listdir(units)):
+            p = os.path.join(units, o, "unit.json")
+            if os.path.exists(p):
+                with open(p) as f:
+                    out.append(json.load(f))
+    return out
+
+
+# ------------------------------------------------------------------ commands
+def cmd_new(a):
+    units, _ = paths(a)
+    d = order_dir(units, a.order)
+    if os.path.exists(os.path.join(d, "unit.json")):
+        sys.exit(f"'{a.order}' already has a unit. Use rotate for a new key.")
+    taken = {u["unit_id"] for u in all_units(units)}
+    rec = {"order": a.order, "unit_id": new_unit_id(taken), "key": new_key(),
+           "created": datetime.date.today().isoformat(), "history": []}
+    save(units, a.order, rec)
+    private_dir(os.path.join(d, "sketch-extra"))
+    print(f"{a.order}: unit {rec['unit_id']} created (key saved; it's printed only on the card).")
+    print(f"Put this order's local_config.h (and boot files) in {os.path.join(d, 'sketch-extra')}/, then: build {a.order}, card {a.order}")
+
+def _sketch_version(sketch):
+    with open(os.path.join(sketch, "FourRunnerDash.ino"), encoding="utf-8") as f:
+        m = re.search(r'#define FW_VERSION "([0-9]+\.[0-9]+\.[0-9]+)"', f.read())
+    if not m:
+        sys.exit("FW_VERSION not found in the sketch.")
+    return m.group(1)
+
+def _sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 16), b""):
+            h.update(b)
+    return h.hexdigest()
+
+def cmd_build(a):
+    units, site = paths(a)
+    rec = load(units, a.order)
+    extra = os.path.join(order_dir(units, a.order), "sketch-extra")
+    cfg = os.path.join(extra, "local_config.h")
+    if not os.path.exists(cfg):
+        sys.exit(f"Missing {cfg}")
+    with open(cfg, encoding="utf-8") as f:
+        cfg_text = f.read()
+    if re.search(r"#\s*define\s+UNIT_ID\b", cfg_text):
+        sys.exit("local_config.h must not set UNIT_ID; the build adds it.")
+    sketch = os.path.abspath(a.sketch)
+    version = _sketch_version(sketch)
+
+    work = tempfile.mkdtemp(prefix="hakari-build-", dir=a.work)
+    try:
+        sk = os.path.join(work, "FourRunnerDash")
+        # The whole sketch folder (src/ holds the patched ELMduino), minus any
+        # dash-specific files lying around in the repo copy.
+        shutil.copytree(sketch, sk, ignore=shutil.ignore_patterns(
+            "._*", ".DS_Store", "local_config.h", "boot_video_data.h", "CLAUDE.md", "build"))
+        for n in os.listdir(extra):
+            if n.startswith("._") or n == ".DS_Store":
+                continue
+            shutil.copy2(os.path.join(extra, n), os.path.join(sk, n))
+        with open(os.path.join(sk, "local_config.h"), "a", encoding="utf-8") as f:
+            f.write(f'\n// Added by hakari_unit.py build\n#define UNIT_ID "{rec["unit_id"]}"\n')
+        bp = os.path.join(work, "build")
+        # Rewrite build-machine paths (they end up in error strings) so the
+        # published image doesn't carry the Mac's user name or folder layout.
+        # (The flag is split on spaces, so only space-free paths can be mapped;
+        # the scratch build folder doesn't show up in the image anyway.)
+        home = os.path.expanduser("~")
+        pm = f"-ffile-prefix-map={home}=~" if " " not in home else ""
+        props = [f"--build-property=compiler.c.extra_flags={pm}",
+                 f"--build-property=compiler.cpp.extra_flags={pm}"] if pm else []
+        r = subprocess.run([ACLI, "compile", "--fqbn", FQBN, "--build-path", bp, *props, sk],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            print(r.stdout[-3000:], r.stderr[-3000:])
+            sys.exit("Compile failed; nothing published.")
+        size_line = next((l for l in r.stdout.splitlines() if l.startswith("Sketch uses")), "")
+        print(size_line)
+
+        app = os.path.join(bp, "FourRunnerDash.ino.bin")
+        blob = open(app, "rb").read()
+        # Belt and braces: the image must carry this unit's ID and the version.
+        for needle in (rec["unit_id"].encode(), version.encode(), b"HAKARI fw="):
+            if needle not in blob:
+                sys.exit(f"Built image is missing {needle!r}; nothing published.")
+        if home.encode() in blob or b"/Users/" in blob:
+            sys.exit("Built image still contains a local path; nothing published.")
+        if len(blob) > APP_SLOT:
+            sys.exit("Image is bigger than the app slot; nothing published.")
+        profile = re.search(r'#define PROFILE_NAME "([^"]+)"', cfg_text)
+        if not profile:
+            inc = re.search(r'#include\s+"(profiles/[^"]+)"', cfg_text)
+            if inc:
+                with open(os.path.join(sk, inc.group(1)), encoding="utf-8") as f:
+                    profile = re.search(r'#define PROFILE_NAME "([^"]+)"', f.read())
+        profile = profile.group(1) if profile else "4Runner 3rd gen '99-'02 automatic"
+
+        dest = os.path.join(site, "u", folder_for(rec["key"]))
+        # Keep the release being replaced as "previous" (one step back).
+        prev_manifest = None
+        cur_m = os.path.join(dest, "manifest.json")
+        if os.path.exists(cur_m):
+            with open(cur_m) as f:
+                cur = json.load(f)
+            if cur.get("version") != version or a.force_prev:
+                shutil.rmtree(os.path.join(dest, "prev"), ignore_errors=True)
+                os.makedirs(os.path.join(dest, "prev"))
+                for p in cur["parts"]:
+                    shutil.move(os.path.join(dest, p["file"]), os.path.join(dest, "prev", p["file"]))
+                prev_manifest = {k: cur[k] for k in ("version", "built", "parts")}
+            else:
+                prev_manifest = cur.get("previous")
+        os.makedirs(dest, exist_ok=True)
+
+        parts = []
+        for name, off, fn in PARTS:
+            src = os.path.join(bp, fn)
+            out = f"{name}-{version}.bin"
+            shutil.copy2(src, os.path.join(dest, out))
+            parts.append({"name": name, "file": out, "offset": off,
+                          "size": os.path.getsize(src), "sha256": _sha(src)})
+        man = {"schema": 1, "unit": rec["unit_id"], "version": version, "profile": profile,
+               "chip": "ESP32", "built": datetime.date.today().isoformat(), "parts": parts}
+        if prev_manifest:
+            man["previous"] = prev_manifest
+        with open(cur_m, "w") as f:
+            json.dump(man, f, indent=1)
+        # Remove stale part files of older versions (not in manifest or prev/).
+        keep = {p["file"] for p in parts} | {"manifest.json", "prev"}
+        for n in os.listdir(dest):
+            if n not in keep:
+                p = os.path.join(dest, n)
+                shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+        rec["version"] = version
+        rec["built"] = man["built"]
+        save(units, a.order, rec)
+        print(f"{a.order}: unit {rec['unit_id']} v{version} published to {dest}")
+        print("Rebuild the site (build.py) and deploy to make it live.")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+def cmd_rotate(a):
+    units, site = paths(a)
+    rec = load(units, a.order)
+    old = os.path.join(site, "u", folder_for(rec["key"]))
+    rec["history"].append({"retired": datetime.date.today().isoformat(), "folder": folder_for(rec["key"])})
+    rec["key"] = new_key()
+    save(units, a.order, rec)
+    if os.path.isdir(old):
+        new = os.path.join(site, "u", folder_for(rec["key"]))
+        os.replace(old, new)     # same files, new secret folder; the old key now finds nothing
+    print(f"{a.order}: new key saved (unit {rec['unit_id']}). Print the new card: card {a.order}")
+    print("The old key stops working once the site is rebuilt and deployed. Netlify also keeps")
+    print("every earlier deploy reachable at its own address: delete the older deploys in")
+    print("Netlify (Deploys) so the old key's folder is really gone.")
+
+def _qr_png(text, out):
+    swift = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qr.swift")
+    # The text goes in on stdin, so the key never shows in the process list.
+    r = subprocess.run(["/usr/bin/swift", swift, out], input=text, capture_output=True, text=True)
+    if r.returncode != 0 or not os.path.exists(out):
+        sys.exit("QR code failed: " + r.stderr[-500:])
+    os.chmod(out, 0o600)
+
+def cmd_card(a):
+    units, _ = paths(a)
+    rec = load(units, a.order)
+    d = order_dir(units, a.order)
+    url = f"{SITE}/update/#k={rec['key']}"   # fragment: never sent to the server
+    _qr_png(url, os.path.join(d, "card-qr.png"))
+    k = pretty(rec["key"])
+    html = f"""<!doctype html><html lang="en"><meta charset="utf-8"><title>Hakari update card</title>
+<style>
+@page {{ size: 3.5in 2in; margin: 0 }}
+body {{ margin: 0; font: 9pt/1.3 -apple-system, Helvetica, Arial, sans-serif; color: #111 }}
+.card {{ width: 3.5in; height: 2in; box-sizing: border-box; padding: .14in .16in; display: flex; gap: .14in }}
+.qr img {{ width: 1.15in; height: 1.15in; image-rendering: pixelated }}
+h1 {{ font-size: 10.5pt; margin: 0 0 .04in }}
+.key {{ font: 600 11.5pt/1.2 ui-monospace, Menlo, monospace; letter-spacing: .02em; margin: .05in 0 }}
+.small {{ font-size: 7.5pt; color: #444 }}
+</style>
+<div class="card"><div class="qr"><img src="card-qr.png" alt="QR code"><div class="small">Unit {rec['unit_id']}</div></div>
+<div><h1>Hakari firmware updates</h1>
+<div>Your update key:</div><div class="key">{k}</div>
+<div class="small">Scan the code, or open <b>hakari-gauge.netlify.app/update</b> on a computer (Chrome or Edge) and type the key.
+Keep this card. Only use that address: I will never send a different update link.</div></div></div></html>"""
+    p = os.path.join(d, "card.html")
+    private_write(p, html)
+    print(f"Card: {p} (open in a browser and print at 100%, business-card size)")
+
+def cmd_list(a):
+    units, _ = paths(a)
+    for u in all_units(units):
+        print(f"{u['order']:<20} unit {u['unit_id']}  v{u.get('version', '-'):<8} built {u.get('built', '-')}")
+
+def cmd_check(a):
+    k = normalize(getpass.getpass("Key (not shown): "))
+    if not k:
+        sys.exit("Not a valid key (wrong length, a typo, or a character that isn't used).")
+    print(f"OK {pretty(k)} -> /u/{folder_for(k)}/")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--units", help="private folder with one sub-folder per order")
+    ap.add_argument("--site-units", help="folder the site build copies to /u/")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for n in ("new", "card", "rotate"):
+        s = sub.add_parser(n); s.add_argument("order")
+    b = sub.add_parser("build"); b.add_argument("order")
+    b.add_argument("--sketch", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "FourRunnerDash"))
+    b.add_argument("--work", default=None, help="scratch folder for the build (default: system temp)")
+    b.add_argument("--force-prev", action="store_true", help="keep the current files as 'previous' even at the same version")
+    sub.add_parser("list")
+    sub.add_parser("check")
+    a = ap.parse_args(argv)
+    {"new": cmd_new, "build": cmd_build, "card": cmd_card, "rotate": cmd_rotate,
+     "list": cmd_list, "check": cmd_check}[a.cmd](a)
+
+if __name__ == "__main__":
+    main()

@@ -58,6 +58,17 @@
 #include "local_config.h"
 #endif
 
+// Firmware version: bump it for every release (shown on INFO and sent over USB
+// at power-on so the update page can tell which version a dash runs).
+#define FW_VERSION "1.0.0"
+
+// Unit ID: set per dash in local_config.h by the release script (letters and
+// digits, not secret). The update page checks it before flashing so one dash's
+// image can't land on another dash by mistake. "DIY" = a self-built dash.
+#ifndef UNIT_ID
+#define UNIT_ID "DIY"
+#endif
+
 // No profile picked: the '99-'02 3rd-gen 4Runner automatic (the truck this was built on)
 #ifndef PROFILE_NAME
 #include "profiles/4runner_3rdgen_auto.h"
@@ -2486,12 +2497,13 @@ void drawInfoPage(bool force) {
 
   int top = HEADER_H + 4, bottom = SCREEN_H - NAV_H - 4;
   gfx->fillRect(0, top, SCREEN_W, bottom - top, C_BG);
-  maintRow(top + 4,   "BATTERY AT KEY-ON",   batt, bc);
-  maintRow(top + 24,  "CHARGING",            chg,  C_TEXT);
-  maintRow(top + 44,  "SCREEN",              scr,  C_TEXT);
-  maintRow(top + 64,  "LIGHT (0 = BRIGHT)",  ldr,  C_TEXT);
-  maintRow(top + 84,  "SPEED CORRECTION",    spd,  C_TEXT);
-  maintRow(top + 104, "TRUCK REPORTS",       rep,  C_TEXT);
+  maintRow(top + 2,   "BATTERY AT KEY-ON",   batt, bc);
+  maintRow(top + 20,  "CHARGING",            chg,  C_TEXT);
+  maintRow(top + 38,  "SCREEN",              scr,  C_TEXT);
+  maintRow(top + 56,  "LIGHT (0 = BRIGHT)",  ldr,  C_TEXT);
+  maintRow(top + 74,  "SPEED CORRECTION",    spd,  C_TEXT);
+  maintRow(top + 92,  "TRUCK REPORTS",       rep,  C_TEXT);
+  maintRow(top + 110, "FIRMWARE / UNIT",     String(FW_VERSION) + " " + UNIT_ID, C_DIM);
 
   int by = bottom - 36, bw = (SCREEN_W - 20) / 4;
   gfx->setTextSize(1);
@@ -3162,6 +3174,7 @@ void bootAnimation() {
 // =====================================================================
 void setup() {
   Serial.begin(115200);
+  printIdentity();   // first thing, so the update page can read it right after a reset
 
   ledcAttach(LED_R, 5000, 8);   // PWM for any colour (rainbow mode)
   ledcAttach(LED_G, 5000, 8);
@@ -3221,6 +3234,11 @@ void setup() {
   }
 }
 
+// One line the update page looks for. Read-only: it reports, it changes nothing.
+void printIdentity() {
+  Serial.printf("\nHAKARI fw=%s unit=%s profile=%s\n", FW_VERSION, UNIT_ID, PROFILE_NAME);
+}
+
 // Bench test over the USB cable: send "rainbow" (115200 baud) to play one
 // rainbow cycle on the back light, whatever the LED mode or connection state.
 // Only the USB serial port listens; nothing reaches the truck.
@@ -3230,7 +3248,9 @@ void serialCommands() {
     char ch = Serial.read();
     if (ch != '\n' && ch != '\r') { if (line.length() < 32) line += ch; continue; }
     line.trim();
-    if (line.equalsIgnoreCase("rainbow")) {
+    if (line.equalsIgnoreCase("version")) {
+      printIdentity();
+    } else if (line.equalsIgnoreCase("rainbow")) {
       Serial.println("LED: one rainbow cycle");
       uint32_t t0 = millis();
       while (millis() - t0 < RAINBOW_CYCLE_MS) {
