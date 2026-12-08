@@ -220,6 +220,14 @@ At power-on the dash plays a ~3.3 s intro: a chrome emblem spins in and settles 
 - The connection screens use the same chrome "4RUNNER" lettering as their title, with **DASH** underneath (`title_screen.png` in the same preview folder).
 - With the serial monitor open, the board prints `Boot animation: N frames in M ms (X fps)` at start-up.
 
+## Custom boot video
+Instead of the startup animation, a dash can play its own short boot video (about 4.6 s). The video is rendered on a computer, not drawn live, so it can use soft light, glow, blur and smooth fonts.
+- Make one with `tools/bootvideo/render.py` (Python 3 with numpy, scipy and Pillow; ffmpeg for the preview). Scenes: `skyline`, `topo`, `crawler`, `annoyed`, `chrome`. Example: `python3 tools/bootvideo/render.py crawler --name "Your name" --line1 "2.5in lift" --out preview --install`. It writes `preview/preview.mp4` and `preview/poster.png` to check first; `--install` copies `boot_video_data.h` into the `FourRunnerDash` folder.
+- Upload as usual. If `boot_video_data.h` is present, the video plays instead of the startup animation; delete the file to go back. It's ignored by git, so your name stays off GitHub.
+- Size: each frame stores only what changed, as small JPEGs (decoded by the ESP32's built-in decoder). Videos are 0.2–1.4 MB; the firmware leaves about 1.8 MB free.
+- With the serial monitor open, the board prints `Boot video: N frames in M ms (X fps)`. It never skips frames, so if the board decodes slower than 15 fps the video just runs a little longer.
+- The text uses Montserrat (SIL Open Font License 1.1, see `licenses/`), baked into the frames.
+
 ## The light on the back of the board
 INFO > **LED MODE** cycles **STATUS** (green while the ECU is answering), **RAINBOW** (slow colour cycle, dimmer at night) and **OFF**. Your choice is remembered. In every mode an alarm still takes over the light (amber, or flashing red), and it shows blue while looking for the adapter. On the bench, with the board on USB, sending the line `rainbow` at 115200 baud plays one colour cycle so you can see it without the truck.
 
@@ -279,5 +287,5 @@ CODES > **CLEAR**, lift your finger, then tap **CONFIRM** within 5 s. CONFIRM ha
 - Unplug the VP11 if the truck will sit for more than a few days, so it doesn't drain the battery.
 
 ## Ideas for v2
-- Wi-Fi phone dashboard (password-protected)
-- SD card logging of trips (the CYD's SD slot shares pins with the touch controller, so this needs some pin juggling)
+- Firmware updates from a browser over USB (the No FS partition layout leaves room for it)
+- SD card logging of trips (the CYD's microSD slot is on its own SPI pins: 18/19/23, CS 5)
