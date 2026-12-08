@@ -49,6 +49,8 @@ The sketch is set up for a '99–'02 4Runner automatic out of the box. For any o
 
 The profiles (`4runner_3rdgen_auto`, `4runner_3rdgen_no_trans`, `tacoma_1stgen_auto`, `tacoma_1stgen_no_trans`, `gx470`, `4runner_4thgen_v8`, `landcruiser_80`), what each one changes and ready-made `local_config.h` templates (units on first power-on, adapter address, oil interval) are in [`profiles/README.md`](profiles/README.md). `local_config.h` is never shared on GitHub, so each dash can have its own.
 
+**Wired link (in development).** `#define OBD_LINK OBD_LINK_WIRED` in `local_config.h` builds the dash without Bluetooth: it talks to the truck itself through a K-line chip and a CAN chip on a small carrier board (pins in the USER SETTINGS block, `WIRED_*`), and picks the protocol on its own. The code is in `src/wired/` and is tested only against the simulated trucks in `tools/stress` so far, not on a truck. Bluetooth (`OBD_LINK_BT`, the VP11) stays the default.
+
 Only the '99 4Runner automatic has been tested on a real truck. The GX470 and 4th-gen 4Runner trans temps use a different, Toyota-specific request that owners have published but that hasn't been checked on one of those trucks for this project yet.
 
 ## 2. Upload to the board

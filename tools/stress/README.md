@@ -24,6 +24,18 @@ tools/stress/build.sh gx470
 tools/stress/build/stress_gx470 fuzz --loops 2000000 --seed 3
 ```
 
+### Wired build
+
+`wired` builds the dash with `OBD_LINK_WIRED`: its own K-line and CAN code (`FourRunnerDash/src/wired`) instead of Bluetooth, against fake trucks on the wire. K-line profiles get an ISO 9141-2 engine computer that checks the 5-baud wake-up timing, checksums and the 55 ms gap between requests. CAN profiles (TOYOTA_EXT) get an engine and a transmission computer with multi-frame (ISO-TP) replies. Both answer from the same truck model as the Bluetooth adapter, and every request that reaches the truck goes through the same read-only check.
+
+```bash
+tools/stress/run_all.sh quick wired
+tools/stress/build.sh gx470 wired
+tools/stress/build/stress_gx470_wired churn --cycles 100
+```
+
+For wired, the adapter's faults mean: unplugged / out of range = the OBD wires are disconnected, silent = the ECUs don't answer, slow = late replies (some past the protocol limits), fuzz = corrupt frames (flipped bits, lost checksums, junk, broken multi-frame replies, "response pending", other CAN traffic). `elmcrash` is Bluetooth-only. The fake board has the battery divider fitted (`WIRED_VBAT_PIN`), as the carrier board will.
+
 | Scenario | What it attacks |
 |---|---|
 | `drive --days N` | Daily driving and parking, walking through every units / LED / screen mode. Checks live readings, flash writes per hour and the odometer |
