@@ -809,6 +809,43 @@ static void scnElmCrash() {
 
 // Parked with the key off while the dash stays powered (an always-on 12 V socket):
 // how hard does it keep working the adapter, and what does the screen say?
+static long nvsWritesOf(const char *k);
+// The dash moved from a single-bank truck (or the bench simulator) to a V6:
+// the saved "which readings does this truck have" answer must not keep hiding
+// bank 2 fuel trims. Regression test for the sticky PID scan (2026-12-10).
+static bool ltft2Shows(double within) {
+  double end = nowS() + within;
+  while (nowS() < end) { step(); if (rd[P_LTFT2].valid && rd[P_STFT2].valid) return true; }
+  return false;
+}
+static void scnMoveTruck() {
+  truck.bank2 = false;
+  bootDash();
+  keyOn();
+  recovers(120, "first connect, 4-cyl");
+  runFor(30);
+  if (!scanned || maskHasPid(pidMask, 0x09)) { fail("movetruck: 4-cyl scan saved without bank 2", fmt("scanned=%d", scanned)); return; }
+  pass("movetruck: 4-cyl scan saved without bank 2");
+  page = PAGE_FUEL;
+  // Adapter unplugged, plugged into a V6, dash never restarted
+  ad.powered = false; runFor(20); truck.bank2 = true; ad.powered = true;
+  recovers(200, "adapter moved to a V6");
+  if (ltft2Shows(120)) pass("movetruck: bank 2 trims show after the adapter moves to a V6");
+  else fail("movetruck: bank 2 trims show after the adapter moves to a V6", fmt("ltft2 valid=%d unsupported=%d onTruck=%d", rd[P_LTFT2].valid, rd[P_LTFT2].unsupported, onTruck(P_LTFT2)));
+  // Same truck, many reconnects: the saved answer is only rewritten when it changes
+  long w0 = nvsWritesOf("pidMask");
+  for (int i = 0; i < 5; i++) { ad.inRange = false; runFor(5); ad.inRange = true; recovers(200, "BT drop on the V6"); runFor(30); }
+  long w1 = nvsWritesOf("pidMask");
+  if (w1 == w0) pass("movetruck: no flash write when the truck's answer is unchanged");
+  else fail("movetruck: no flash write when the truck's answer is unchanged", fmt("%ld writes in 5 reconnects", w1 - w0));
+  // Back to the 4-cyl: bank 2 goes back to N/A rather than "--" forever
+  ad.powered = false; runFor(20); truck.bank2 = false; ad.powered = true;
+  recovers(200, "adapter moved back to the 4-cyl");
+  runFor(60);
+  if (!onTruck(P_LTFT2)) pass("movetruck: back on the 4-cyl, bank 2 is skipped again");
+  else fail("movetruck: back on the 4-cyl, bank 2 is skipped again", "onTruck(LTFT2) still true");
+}
+
 static void scnParked() {
   bootDash();
   keyOn();
@@ -971,7 +1008,7 @@ int main(int argc, char **argv) {
 #ifdef STRESS_ASAN
   __sanitizer_set_death_callback(onDeath);
 #endif
-  if (argc < 2) { fprintf(stderr, "usage: %s drive|fuzz|churn|touch|rollover|values|nvs|render|parked|elmcrash|trip [options]\n", argv[0]); return 2; }
+  if (argc < 2) { fprintf(stderr, "usage: %s drive|fuzz|churn|touch|rollover|values|nvs|render|parked|elmcrash|trip|movetruck [options]\n", argv[0]); return 2; }
   std::string scn = argv[1];
   long n = -1; const char *out = ".";
   for (int i = 2; i < argc; i++) {
@@ -993,6 +1030,7 @@ int main(int argc, char **argv) {
   else if (scn == "nvs") scnNvs(n < 0 ? 0 : n);
   else if (scn == "render") scnRender(out);
   else if (scn == "parked") scnParked();
+  else if (scn == "movetruck") scnMoveTruck();
   else if (scn == "elmcrash") scnElmCrash();
   else if (scn == "trip") scnTrip(out);
   else { fprintf(stderr, "unknown scenario\n"); return 2; }

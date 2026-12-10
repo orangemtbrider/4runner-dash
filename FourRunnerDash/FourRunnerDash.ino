@@ -648,7 +648,10 @@ uint32_t engineRunSince = 0;
 // Supported-PID scan (saved)
 uint32_t pidMask[3] = { 0, 0, 0 };   // PIDs 01-20, 21-40, 41-60; MSB = lowest PID
 bool     scanned = false;
-bool     scanTried = false;
+bool     scanTried = false;          // scanned since this connection (the saved mask
+                                    // is used until then, so a unit moved from another
+                                    // truck or the bench simulator can't keep hiding
+                                    // readings, e.g. bank 2 fuel trims, forever)
 String   infoMsg = "";
 String   shownInfoSig = "";
 uint32_t lastInfoDraw = 0;
@@ -1438,6 +1441,7 @@ void resetReadings() {
   lastRestV = NO_TEMP;
   engineRunSince = 0;
   protoKnown = false;
+  scanTried = false;            // re-ask which readings this truck supports
   extTrans = false;
   extStep = 0;
   lastMafMs = 0;
@@ -2728,9 +2732,10 @@ void doScan() {
     ok = true;
   }
   if (ok) {
+    bool changed = !scanned || memcmp(pidMask, m, sizeof(m)) != 0;
     memcpy(pidMask, m, sizeof(m));
     scanned = true;
-    prefs.putBytes("pidMask", pidMask, sizeof(pidMask));
+    if (changed) prefs.putBytes("pidMask", pidMask, sizeof(pidMask));   // write flash only on a change
     infoMsg = "Scan done.";
   } else {
     infoMsg = "Scan failed. Key ON? Try again.";
@@ -3609,8 +3614,9 @@ void loop() {
     if (page == PAGE_CODES) drawCodesPage();
   }
 
-  // First connection ever: ask the truck which readings it supports
-  if (pending == PA_NONE && ecuSeen && !scanned && !scanTried) {
+  // Every connection: ask the truck which readings it supports (the saved
+  // answer may be from another truck; a failed scan keeps the saved one)
+  if (pending == PA_NONE && ecuSeen && !scanTried) {
     pending = PA_SCAN;
     scanTried = true;
   }
