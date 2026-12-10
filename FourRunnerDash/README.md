@@ -234,7 +234,8 @@ Colours, card and button corners, the header line, the header name and the title
 
 Notes:
 - The preview runs the dash's own drawing code on the Mac, so layout and text match the board exactly. The real panel's colours shift a bit with viewing angle, so judge final colours on the dash.
-- MAIN, FUEL, the header and the tabs use the smooth font; CODES, MAINT, TRIP, INFO and the connection screens still use the board's built-in blocky font. To change the smooth font or its sizes, run `tools/make_font.py` (it rebuilds `font_smooth.h`), then re-flash.
+- MAIN, FUEL, the header and the tabs use the smooth font; CODES, MAINT, TRIP, INFO and the connection screens' status lines still use the board's built-in blocky font. To change the smooth font or its sizes, run `tools/make_font.py` (it rebuilds `font_smooth.h`), then re-flash.
+- The connection screens' title is the Hakari Gauge seal and wordmark, a pre-rendered image in `wordmark_hakari.h`. To redraw it (size, colours), run `tools/make_wordmark.py` (needs Pillow; uses Inter from `tools/fonts/`), then re-flash.
 - The customizer only works on your Mac (it refuses anything that isn't this Mac's browser), and it never touches the truck or the board.
 
 ## Connecting to the adapter

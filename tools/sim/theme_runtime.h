@@ -22,6 +22,3 @@ namespace simtheme { long num(const char *k); const char *str(const char *k); }
 #define BUTTON_RADIUS ((int)simtheme::num("BUTTON_RADIUS"))
 #define HEADER_LINE   ((int)simtheme::num("HEADER_LINE"))
 #define HEADER_TITLE  simtheme::str("HEADER_TITLE")
-#define TITLE_STYLE   ((int)simtheme::num("TITLE_STYLE"))
-#define TITLE_TEXT    simtheme::str("TITLE_TEXT")
-#define SUBTITLE_TEXT simtheme::str("SUBTITLE_TEXT")

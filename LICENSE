@@ -23,3 +23,7 @@ SOFTWARE.
 The font data in FourRunnerDash/font_smooth.h is derived from Barlow Condensed
 and is licensed separately under the SIL Open Font License 1.1
 (see licenses/OFL-Barlow.txt).
+
+The Hakari Gauge wordmark in FourRunnerDash/wordmark_hakari.h is rendered from
+Inter (tools/fonts/InterVariable.ttf), licensed separately under the SIL Open
+Font License 1.1 (see licenses/OFL-Inter.txt).

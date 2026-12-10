@@ -86,7 +86,6 @@ A CAN truck (GX470, 4th-gen 4Runner) can't be tested in a K-line truck. Before h
 | `HERO_LAYOUT` | `HERO_TRANS_COOLANT` or `HERO_COOLANT_VOLTS` |
 | `OIL_INTERVAL_KM` | Default oil change interval |
 | `THERMO_OK_C` | Coolant temp that counts as "thermostat opened" |
-| `TITLE_STYLE`, `TITLE_TEXT` | Tacoma, GX470 and LC80 profiles use a plain-text title on the connection screens (the chrome lettering spells 4RUNNER) |
 
 `TOYOTA_EXT_PAN_BYTE` and `TOYOTA_EXT_TC_BYTE` (only for `TRANS_TOYOTA_EXT`) say which bytes of the 21D9 reply hold the two temperatures. Leave them alone unless a check against Techstream shows the reading is off (see the notes by `TRANS_TOYOTA_EXT` in the sketch).
 

@@ -376,6 +376,7 @@ uint8_t OBD_MAC[6] = OBD_MAC_BYTES;
 // =====================================================================
 #include "theme.h"
 #include "font_smooth.h"   // smooth number/label font (tools/make_font.py)
+#include "wordmark_hakari.h" // connection-screen title (tools/make_wordmark.py)
 static_assert(sizeof(HEADER_TITLE) <= 12, "HEADER_TITLE is longer than 11 characters");
 
 // =====================================================================
@@ -1213,10 +1214,10 @@ uint8_t  elmInitFails = 0;
 // Full-screen message used during connection
 void splash(const String &line1, const String &line2) {
   gfx->fillScreen(C_BG);
-  // Title: the boot animation's chrome "4RUNNER" lettering, with DASH under it.
-  // Falls back to the plain font if memory is short. TITLE_STYLE 1 = always plain.
-  if (TITLE_STYLE == 0 && drawTitleWordmark()) drawCentered(SUBTITLE_TEXT, SCREEN_W / 2, 74, 2, C_ACCENT, C_BG);
-  else                                         drawCentered(TITLE_TEXT, SCREEN_W / 2, 60, 3, C_ACCENT, C_BG);
+  // Title: the Hakari Gauge lockup (seal + wordmark), a pre-rendered bitmap from
+  // tools/make_wordmark.py, baseline at y 62. No Toyota lettering on sold units.
+  gfx->draw16bitRGBBitmap((SCREEN_W - WORDMARK_W) / 2, 62 - WORDMARK_BASELINE,
+                          (uint16_t *)wordmark_hakari, WORDMARK_W, WORDMARK_H);
   drawCentered(line1, SCREEN_W / 2, 120, 2, C_TEXT, C_BG);
   drawCentered(line2, SCREEN_W / 2, 150, 1, C_DIM, C_BG);
 }
@@ -3397,7 +3398,7 @@ static int run(NowFn now, PushFn push, TickFn tick) {
 }
 
 // The finished wordmark (no wipe or shine) with its baseline moved by oy px, drawn
-// in bands over rows y0..y1. Used as the title on the connection screens.
+// in bands over rows y0..y1. Used by tools/boot_preview.cpp.
 // Returns false (draws nothing) if there isn't enough memory.
 typedef void (*PushFn2)(int x, int y, uint16_t *pix, int w, int h);
 static bool drawWordmark(float oy, int y0, int y1, PushFn2 push, uint16_t bg) {
@@ -3435,12 +3436,6 @@ static uint32_t bootAnimStartMs = 0;
 static float bootAnimNow() { return (millis() - bootAnimStartMs) / 1000.0f; }
 static void bootAnimPush(int x, int y, uint16_t *pix, int w, int h) { gfx->draw16bitRGBBitmap(x, y, pix, w, h); }
 static void bootAnimTick() { esp_task_wdt_reset(); }
-
-// Chrome wordmark as the connection screens' title: letters from y ~24 to the
-// baseline at ~59 (the animation draws it with its baseline at 213).
-bool drawTitleWordmark() {
-  return bootanim::drawWordmark(-153.5f, 20, 66, bootAnimPush, C_BG);
-}
 
 void bootAnimation() {
   gfx->fillScreen(0x0000);   // the animation draws on pure black; C_BG would leave boxes around it
