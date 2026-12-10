@@ -87,6 +87,8 @@ If it always matches coolant, or shows **N/A**, your ECU isn't reporting it. A m
 
 **GX470 and 4th-gen 4Runner V8 (2005+, CAN):** these use Toyota's mode 21 PID D9 request to the engine computer, as published by owners using Torque Pro and ScanGauge. It's a read-only request, like the others, and it has two sensors: the pan (TRANS card) and the torque converter (**T/C** in the strip). It's **unverified** on these trucks for this project. Check both against Techstream or a ScanGauge if you can. The serial monitor prints every `21D9 reply` so the bytes can be compared. 2003–04 trucks use an older protocol: the dash spots that and asks for mode 01 PID B4 instead. The dash only sends the D9 request when the adapter reports an 11-bit CAN bus, and it sets the adapter back to the normal "all ECUs" address straight after.
 
+**Trans byte self-check (D9 trucks):** the sources disagree on which bytes of the D9 reply hold the pan temperature, so the dash decodes both candidates. On a cold start (parked for hours: coolant at most 40 °C and within 6 °C of intake air, engine running under 2 minutes) it keeps the one that reads within 8 °C of the coolant and saves it. Until that first cold start the card says **TRANS?** and still alarms. If neither candidate matches on two cold starts in a row, the card shows **N/A** with a **TRANS CHECK** badge instead of a number that could be wrong. A later cold start that matches clears it. **SCAN TRUCK** on an already-scanned dash starts the check over (for moving it to another truck). `TOYOTA_EXT_AUTO_CHECK 0` in `local_config.h` turns the check off.
+
 ---
 
 ## Troubleshooting
@@ -137,6 +139,8 @@ Every trip, the dash watches whether coolant reaches **80 °C** within **15 minu
 - **CHECK (72 C)**: it didn't warm up in time. The header also shows **THERMOSTAT?** for the rest of the trip.
 
 One CHECK on a -30 °C day could be a fluke. Several in a row means it's worth having the thermostat looked at. The 80 °C figure (`THERMO_OK_C`) comes from the vehicle profile: the 5VZ-FE and 2UZ-FE thermostats open at 80–84 °C per their repair manuals, and the Land Cruiser 80's 1FZ-FE at about 82 °C. Check it against your repair manual.
+
+**Learned threshold (GX470 and 4th-gen V8 and V6 profiles):** the 2UZ-FE and 1GR-FE thermostats open at 80–84 °C (their repair manuals' cooling service data). The check starts at 80 °C. After 8 trips that pass, the dash takes the median of those trips' warm coolant level, subtracts 6 °C, and uses that as the threshold, never below 80 °C and never above 84 °C. A truck that normally runs 92 °C but only reaches 81 °C (a thermostat sticking open) then gets CHECK, which the plain 80 °C check would miss. The learned value is saved and then frozen, so a thermostat that fails slowly can't pull it down. **SCAN TRUCK** on an already-scanned dash starts it over. Another profile can turn it on by setting `THERMO_OK_MAX_C` to the top of its manual's opening range.
 
 ## Trans fluid heat minutes
 

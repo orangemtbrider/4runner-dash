@@ -47,6 +47,8 @@ For wired, the adapter's faults mean: unplugged / out of range = the OBD wires a
 | `nvs --case 0..7` | Start-up with missing, wrong-type or nonsense saved values |
 | `parked` | Key off for 4 hours with the dash still powered. Regression test for M1: slow probing, grey `KEY OFF?`, dim screen, LED off, quick recovery on key-on or a tap, and a silent ECU with the engine running stays red |
 | `render OUTDIR` | Extreme values on every page, saved as PPM pictures |
+| `transcheck` | Trans self-check on TOYOTA_EXT profiles (build with `kwp` for a 2003–04 B4 truck): a cold start confirms the reading, switches to a truck using one byte earlier (21D9 only), fails to N/A + badge (no alarm) on a truck neither fits, recovers, survives a reboot, and a warm start decides nothing |
+| `thermolearn` | Learned thermostat threshold: manual value until 8 good trips, learned and capped at the range top, catches a truck stuck below its normal level, frozen after, failing trips aren't samples, never below the manual, a towing outlier doesn't move it, survives a reboot. Profiles without `THERMO_OK_MAX_C`: unchanged plain check |
 | `elmcrash` | Regression test for finding E1: malformed and 256-character multi-line replies must not crash ELMduino |
 
 Common options: `--seed N`, `--start-ms N` (the clock at power-on), `--log FILE` (the dash's serial output).

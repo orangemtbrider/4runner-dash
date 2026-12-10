@@ -50,4 +50,5 @@ struct Preferences {
     return i->data.size();
   }
   size_t putBytes(const char *k, const void *d, size_t n) { nvs.put(k, 'Y', d, n); return n; }
+  bool remove(const char *k) { nvs.writes[k]++; return nvs.items.erase(k) > 0; }
 };
