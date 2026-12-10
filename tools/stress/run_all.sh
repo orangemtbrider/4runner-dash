@@ -23,6 +23,7 @@ for p in $PROFILES; do
   run $p rollover rollover &
   run $p values values &
   run $p parked parked &
+  run $p movetruck movetruck &
   wait
   for c in 0 1 2 3 4 5 6 7; do run $p nvs$c nvs --case $c & done
   mkdir -p "$R/render"; run $p render render "$R/render" &
