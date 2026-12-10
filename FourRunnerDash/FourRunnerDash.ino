@@ -466,8 +466,8 @@ const uint8_t PID_CODE[P_COUNT] = { 0, 0x05, 0x0C, 0x0D, 0, 0x0F, 0x06, 0x07, 0x
                                     0x10, 0, 0, 0 };
 
 // Pages
-enum Page { PAGE_MAIN, PAGE_FUEL, PAGE_CODES, PAGE_MAINT, PAGE_INFO, PAGE_COUNT };
-const char *PAGE_NAMES[PAGE_COUNT] = { "MAIN", "FUEL", "CODES", "MAINT", "INFO" };
+enum Page { PAGE_MAIN, PAGE_FUEL, PAGE_CODES, PAGE_MAINT, PAGE_TRIP, PAGE_INFO, PAGE_COUNT };
+const char *PAGE_NAMES[PAGE_COUNT] = { "MAIN", "FUEL", "CODES", "MAINT", "TRIP", "INFO" };
 Page page = PAGE_MAIN;
 
 
@@ -524,6 +524,35 @@ const uint32_t CONFIRM_GAP_MS = 500;  // CONFIRM must be a separate press this l
 const float NO_TEMP = -999;
 float    tripMaxTrans = NO_TEMP;
 float    prevTrans    = NO_TEMP;   // last good trans reading, for the spike guard
+
+// Trip summary (TRIP page): this trip and the one before, so whoever checks the truck
+// later sees the hottest engine and trans temps, any warnings and any codes. It's on
+// the screen for anyone to see, not hidden. The trip in progress is saved at stops and
+// when a warning starts; it becomes "last trip" when the key goes off after driving,
+// or at the next power-on if the dash lost power first.
+struct TripSum {
+  uint8_t  ver;                    // TRIP_SUM_VER: anything else is ignored
+  uint8_t  warnMask;               // TW_* bits: which warnings went off
+  uint8_t  warnCount;              // warnings that went off (each start counts once)
+  uint8_t  codeCount;              // stored + pending codes seen (most at once)
+  uint32_t driveSec;               // time above 20 km/h
+  uint32_t distM;
+  float    maxCoolant, maxTrans;   // C, NO_TEMP if none
+  char     firstCode[8];
+};
+const uint8_t TRIP_SUM_VER = 1;
+enum { TW_TRANS = 1, TW_TRANS_CRIT = 2, TW_COOLANT = 4, TW_COOLANT_CRIT = 8,
+       TW_VOLTS = 16, TW_TRIM = 32, TW_CODES_READ = 64 };
+TripSum  tripCur, tripLast;
+bool     tripLastValid = false;
+bool     tripDirty = false;        // tripCur changed since it was last saved
+int      tripLvl[3] = { 0, 0, 0 }; // last alarm level seen: trans, coolant, volts
+uint32_t tripDriveBaseMs = 0;      // driveMs when this trip started
+double   tripDistM = 0;
+bool     tripWasQuiet = false;
+uint32_t tripSavedMs = 0;         // last routine save (see tripSave)
+bool     tripTrimBase = false;     // fuel trim was already flagged when this trip started
+String   shownTripSig;
 
 // Heartbeat: header dot flips on every fresh ECU reading, so a frozen screen is obvious
 bool     heartbeatOn = false;
@@ -928,6 +957,7 @@ void updateTripMax(float v) {
       tripMaxTrans = confirmed;
       Serial.printf("New trip max trans temp: %.0f C\n", tripMaxTrans);
     }
+    if (confirmed > tripCur.maxTrans) { tripCur.maxTrans = confirmed; tripDirty = true; }
   }
   prevTrans = v;
 }
@@ -1138,6 +1168,7 @@ void drawPage(bool force) {
   }
   else if (page == PAGE_CODES) { if (force) drawCodesPage(); }
   else if (page == PAGE_MAINT) drawMaintPage(force);
+  else if (page == PAGE_TRIP)  drawTripPage(force);
   else                         drawInfoPage(force);
 }
 
@@ -1423,6 +1454,7 @@ const PidId *pollList(uint8_t &n) {
     case PAGE_FUEL:  n = sizeof(POLL_FUEL)  / sizeof(PidId); return POLL_FUEL;
     case PAGE_CODES:
     case PAGE_MAINT:
+    case PAGE_TRIP:
     case PAGE_INFO:  n = sizeof(POLL_CODES) / sizeof(PidId); return POLL_CODES;
     default:         n = sizeof(POLL_MAIN)  / sizeof(PidId); return POLL_MAIN;
   }
@@ -1714,12 +1746,15 @@ void doReadCodes() {
                                                : "No stored codes. Pending: no answer.";
   else                          codesMsg = "Stored codes: no answer. Try again.";
   showCodes();
+  if (okStored || okPending) tripNoteCodes();
 }
 
 // Background check for pending codes, so they show up before the check-engine light.
 // A failed check leaves the last known list alone.
 void doAutoPending() {
-  if (readCodeList("07", "47", pendCodes, pendCount)) showCodes();
+  bool okPending = readCodeList("07", "47", pendCodes, pendCount);
+  bool okStored  = readCodeList("03", "43", dtcCodes, dtcCount);   // for the TRIP page
+  if (okPending || okStored) { showCodes(); tripNoteCodes(); }
 }
 
 void doClearCodes() {
@@ -1824,6 +1859,7 @@ void loadMaint() {
     prefs.getBytes("pidMask", pidMask, sizeof(pidMask));
     scanned = true;
   }
+  loadTripSum();
 }
 
 void saveOdo() {
@@ -1844,6 +1880,7 @@ void addDistance(float kph) {
   if (lastSpeedMs && now - lastSpeedMs <= 5000) {
     uint32_t dt = now - lastSpeedMs;
     if (odoKnown) odoM += (kph + lastSpeedKph) / 2.0 * dt / 3600.0;   // km/h * ms / 3600 = m
+    tripDistM += (kph + lastSpeedKph) / 2.0 * dt / 3600.0;
     if (kph > 20 && lastSpeedKph > 20) { driveMs += dt; checkThermostatDeadline(); }
   }
   lastSpeedMs = now;
@@ -1897,6 +1934,7 @@ void updateCoolantTrip(float v) {
   if (prevCoolant != NO_TEMP) {
     float c = min(v, prevCoolant);
     if (c > tripMaxCoolant) tripMaxCoolant = c;
+    if (c > tripCur.maxCoolant) { tripCur.maxCoolant = c; tripDirty = true; }
   }
   prevCoolant = v;
   if (thermo == TH_PENDING && tripMaxCoolant >= THERMO_OK_C) thermo = TH_OK;
@@ -1937,6 +1975,247 @@ void maybeSaveMaint() {
     if (unsaved >= 500 || (newStop && unsaved >= 10)) saveOdo();
   }
   if (heatSec - savedHeatSec >= 60 || (newStop && heatSec != savedHeatSec)) saveHeat();
+  if (newStop) tripSave();
+}
+
+// ---------------------------------------------------------------------
+//  Trip summary
+// ---------------------------------------------------------------------
+void tripClear(TripSum &t) {
+  memset(&t, 0, sizeof(t));
+  t.ver = TRIP_SUM_VER;
+  t.maxCoolant = t.maxTrans = NO_TEMP;
+}
+
+// Worth keeping as "last trip": it was driven, or something went off
+bool tripWorthKeeping(const TripSum &t) {
+  return t.driveSec >= 60 || t.distM >= 500 || t.warnCount > 0 || t.codeCount > 0;
+}
+
+// A saved record from flash: right size and version, temps that make sense
+bool tripLoad(const char *key, TripSum &t) {
+  if (prefs.getBytesLength(key) != sizeof(TripSum)) return false;
+  prefs.getBytes(key, &t, sizeof(TripSum));
+  if (t.ver != TRIP_SUM_VER) return false;
+  if (!isfinite(t.maxCoolant) || t.maxCoolant < -60 || t.maxCoolant > 200) t.maxCoolant = NO_TEMP;
+  if (!isfinite(t.maxTrans)   || t.maxTrans   < -60 || t.maxTrans   > 200) t.maxTrans   = NO_TEMP;
+  t.firstCode[sizeof(t.firstCode) - 1] = 0;
+  return true;
+}
+
+void tripStart() {
+  tripClear(tripCur);
+  tripDriveBaseMs = driveMs;
+  tripDistM = 0;
+  tripDirty = false;
+  for (int i = 0; i < 3; i++) tripLvl[i] = 0;
+  tripTrimBase = ftFlag[0] || ftFlag[1];   // latched per power-on: count it only if it's new
+}
+
+// Power-on: the trip that was running when power went becomes the last trip
+void loadTripSum() {
+  TripSum t;
+  tripLastValid = tripLoad("trL", tripLast);
+  if (tripLoad("trC", t) && tripWorthKeeping(t)) {
+    tripLast = t;
+    tripLastValid = true;
+    prefs.putBytes("trL", &tripLast, sizeof(TripSum));
+  }
+  if (prefs.isKey("trC")) prefs.remove("trC");
+  tripStart();
+}
+
+void tripRefresh() {
+  uint32_t ds = (driveMs - tripDriveBaseMs) / 1000;
+  uint32_t dm = (uint32_t)tripDistM;
+  if (ds != tripCur.driveSec || dm != tripCur.distM) { tripCur.driveSec = ds; tripCur.distM = dm; tripDirty = true; }
+  if ((ftFlag[0] || ftFlag[1]) && !tripTrimBase && !(tripCur.warnMask & TW_TRIM)) {
+    tripCur.warnMask |= TW_TRIM;
+    if (tripCur.warnCount < 255) tripCur.warnCount++;
+    tripDirty = true;
+  }
+}
+
+// Saved now: a new kind of warning, or codes found (rare, and worth keeping)
+void tripSaveNow() {
+  tripRefresh();
+  prefs.putBytes("trC", &tripCur, sizeof(TripSum));
+  tripDirty = false;
+  tripSavedMs = millis();
+}
+
+// Routine save at a stop: at most every TRIP_SAVE_MIN_S, so stop-and-go traffic
+// doesn't write flash at every stop. A power cut loses at most that much driving.
+const uint32_t TRIP_SAVE_MIN_S = 120;
+void tripSave() {
+  tripRefresh();
+  if (!tripDirty || (tripSavedMs && millis() - tripSavedMs < TRIP_SAVE_MIN_S * 1000UL)) return;
+  tripSaveNow();
+}
+
+// Key off after driving: this trip is done, the next key-on starts a new one
+void tripEnd() {
+  tripRefresh();
+  if (tripWorthKeeping(tripCur)) {
+    tripLast = tripCur;
+    tripLastValid = true;
+    prefs.putBytes("trL", &tripLast, sizeof(TripSum));
+  }
+  if (prefs.isKey("trC")) prefs.remove("trC");
+  tripStart();
+  if (page == PAGE_TRIP) drawPage(true);
+}
+
+void tripTick(bool quiet) {
+  if (quiet && !tripWasQuiet && tripWorthKeeping(tripCur)) tripEnd();
+  tripWasQuiet = quiet;
+}
+
+// A new kind of warning (or one turning critical) is saved straight away, so it
+// isn't lost if the power goes; repeats of one already seen wait for the next save.
+void tripNoteAlarm(int i, int lvl, uint8_t warnBit, uint8_t critBit) {
+  uint8_t was = tripCur.warnMask;
+  if (lvl > 0 && tripLvl[i] == 0) {
+    if (tripCur.warnCount < 255) tripCur.warnCount++;
+    tripCur.warnMask |= warnBit;
+    tripDirty = true;
+  }
+  if (lvl >= 2) tripCur.warnMask |= critBit;
+  tripLvl[i] = lvl;
+  if (tripCur.warnMask != was) tripSaveNow();
+}
+
+// Codes seen: stored and pending together, each code once (a code is often in both)
+void tripNoteCodes() {
+  int n = max(dtcCount, 0);
+  for (int i = 0; i < pendCount; i++) {
+    bool dup = false;
+    for (int j = 0; j < dtcCount && !dup; j++) dup = (pendCodes[i] == dtcCodes[j]);
+    if (!dup) n++;
+  }
+  bool change = !(tripCur.warnMask & TW_CODES_READ);
+  tripCur.warnMask |= TW_CODES_READ;
+  if (n > tripCur.codeCount) {
+    tripCur.codeCount = (uint8_t)min(n, 255);
+    String c = (dtcCount > 0) ? dtcCodes[0] : pendCodes[0];
+    strncpy(tripCur.firstCode, c.c_str(), sizeof(tripCur.firstCode) - 1);
+    tripCur.firstCode[sizeof(tripCur.firstCode) - 1] = 0;
+    change = true;
+  }
+  if (change) tripSaveNow();
+}
+
+String tripTimeText(const TripSum &t) {
+  uint32_t m = (t.driveSec + 30) / 60;
+  if (m < 60) return String(m) + " min";
+  if (m >= 100 * 60) return "99h+";                // keeps the column width
+  char b[12];
+  snprintf(b, sizeof(b), "%luh %02lum", (unsigned long)(m / 60), (unsigned long)(m % 60));
+  return String(b);
+}
+
+String tripDistText(const TripSum &t) {
+  double u = t.distM / unitMetres();
+  return String(u, u < 100 ? 1 : 0) + (unitMi ? " mi" : " km");
+}
+
+String tripTempText(float c) {
+  if (c == NO_TEMP) return "--";
+  return String((int)roundf(cToDisplay(c))) + " " + tempUnit();
+}
+
+String tripWarnText(const TripSum &t, uint16_t &c) {
+  if (t.warnCount == 0) { c = C_OK; return "none"; }
+  c = (t.warnMask & (TW_TRANS_CRIT | TW_COOLANT_CRIT)) ? C_CRIT : C_WARN;
+  return String(t.warnCount);
+}
+
+String tripCodeText(const TripSum &t, uint16_t &c) {
+  if (!(t.warnMask & TW_CODES_READ)) { c = C_DIM; return "--"; }
+  if (t.codeCount == 0) { c = C_OK; return "none"; }
+  c = C_WARN;
+  String s = String(t.firstCode);
+  if (t.codeCount > 1) s += "+" + String(min(t.codeCount - 1, 9));   // "P0420+2"
+  return s;
+}
+
+// "TRANS HOT, ENGINE CRIT, LOW VOLTS" for the footer (CRIT = it reached the red limit)
+String tripWhatText(const TripSum &t) {
+  if (t.warnCount == 0) return "no warnings";
+  String s;
+  if (t.warnMask & TW_TRANS)   s += String(s.length() ? ", " : "") + ((t.warnMask & TW_TRANS_CRIT) ? "TRANS CRIT" : "TRANS HOT");
+  if (t.warnMask & TW_COOLANT) s += String(s.length() ? ", " : "") + ((t.warnMask & TW_COOLANT_CRIT) ? "ENGINE CRIT" : "ENGINE HOT");
+  if (t.warnMask & TW_VOLTS)   s += String(s.length() ? ", " : "") + "LOW VOLTS";
+  if (t.warnMask & TW_TRIM)    s += String(s.length() ? ", " : "") + "FUEL TRIM";
+  return s;
+}
+
+const int TRIP_COL_R[2] = { 214, 312 };   // right edges of the THIS / LAST columns
+
+void tripCell(int col, int y, const String &v, uint16_t c) {
+  gfx->setTextSize(2);
+  gfx->setTextColor(c, C_BG);
+  gfx->setCursor(TRIP_COL_R[col] - textW(v, 2), y);
+  gfx->print(v);
+}
+
+void tripFooter(int y, const String &s, uint16_t c) {
+  gfx->setTextSize(1);
+  gfx->setTextColor(c, C_BG);
+  gfx->setCursor(8, y);
+  gfx->print(s.substring(0, 52));                 // 52 x 6 px fits inside the 8 px margins
+}
+
+void drawTripPage(bool force) {
+  static uint32_t lastCheckMs = 0;
+  if (!force && millis() - lastCheckMs < 500) return;
+  lastCheckMs = millis();
+  tripRefresh();
+
+  const TripSum *t[2] = { &tripCur, tripLastValid ? &tripLast : nullptr };
+  String v[2][6];
+  uint16_t wc[2] = { C_DIM, C_DIM }, cc[2] = { C_DIM, C_DIM };
+  for (int k = 0; k < 2; k++) {
+    if (!t[k]) { for (int r = 0; r < 6; r++) v[k][r] = "--"; continue; }
+    v[k][0] = tripTimeText(*t[k]);
+    v[k][1] = tripDistText(*t[k]);
+    v[k][2] = tripTempText(t[k]->maxCoolant);
+    v[k][3] = (TRANS_SOURCE == TRANS_NONE) ? String("N/A") : tripTempText(t[k]->maxTrans);
+    v[k][4] = tripWarnText(*t[k], wc[k]);
+    v[k][5] = tripCodeText(*t[k], cc[k]);
+  }
+  String what0 = tripWhatText(tripCur);
+  String what1 = tripLastValid ? tripWhatText(tripLast) : String("none saved yet");
+
+  String sig = String(unitF) + String(unitMi) + what0 + what1;
+  for (int k = 0; k < 2; k++) for (int r = 0; r < 6; r++) sig += "|" + v[k][r];
+  if (!force && sig == shownTripSig) return;
+  shownTripSig = sig;
+
+  int top = HEADER_H + 4, bottom = SCREEN_H - NAV_H - 4;
+  gfx->fillRect(0, top, SCREEN_W, bottom - top, C_BG);
+  gfx->setTextSize(1);
+  gfx->setTextColor(C_DIM, C_BG);
+  gfx->setCursor(TRIP_COL_R[0] - textW("THIS TRIP", 1), top + 2);
+  gfx->print("THIS TRIP");
+  gfx->setCursor(TRIP_COL_R[1] - textW("LAST TRIP", 1), top + 2);
+  gfx->print("LAST TRIP");
+
+  const char *labels[6] = { "DRIVE TIME", "DISTANCE", "ENGINE MAX", "TRANS MAX", "WARNINGS", "CODES" };
+  for (int r = 0; r < 6; r++) {
+    int y = top + 14 + r * 20;
+    gfx->setTextSize(1);
+    gfx->setTextColor(C_DIM, C_BG);
+    gfx->setCursor(8, y + 4);
+    gfx->print(labels[r]);
+    for (int k = 0; k < 2; k++) {
+      uint16_t c = (r == 4) ? wc[k] : (r == 5) ? cc[k] : (t[k] ? C_TEXT : C_DIM);
+      tripCell(k, y, v[k][r], c);
+    }
+  }
+  int fy = top + 14 + 6 * 20 + 4;
+  tripFooter(fy,      "This: " + what0, tripCur.warnCount ? C_WARN : C_DIM);
+  tripFooter(fy + 12, "Last: " + what1, (tripLastValid && tripLast.warnCount) ? C_WARN : C_DIM);
 }
 
 // --- MAINT page ---
@@ -2643,7 +2922,11 @@ void handleTouch() {
 //  Alarms
 // =====================================================================
 void updateAlarms() {
-  int lvl = max(alarmLevel(P_TRANS), max(alarmLevel(P_COOLANT), alarmLevel(P_VOLTS)));
+  int lt = alarmLevel(P_TRANS), lc = alarmLevel(P_COOLANT), lv = alarmLevel(P_VOLTS);
+  int lvl = max(lt, max(lc, lv));
+  tripNoteAlarm(0, lt, TW_TRANS, TW_TRANS_CRIT);
+  tripNoteAlarm(1, lc, TW_COOLANT, TW_COOLANT_CRIT);
+  tripNoteAlarm(2, lv, TW_VOLTS, TW_VOLTS);
 
   if (lvl == 2) {
     bool on = (millis() / 250) % 2;
@@ -3363,6 +3646,7 @@ void loop() {
   }
 
   maybeSaveMaint();
+  tripTick(quiet);
   updateStatus();
   drawHeartbeat();
   drawMaintBadge();
