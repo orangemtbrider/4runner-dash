@@ -1,17 +1,21 @@
 #!/bin/zsh
 # Runs the whole stress suite: every scenario on every vehicle profile.
-#   tools/stress/run_all.sh [quick]     quick: shorter runs (~5 min), for after a change
-# Writes tools/stress/build/results/*.txt and prints a summary. Exit code 1 if
+#   tools/stress/run_all.sh [quick] [wired]
+#     quick  shorter runs (~5 min), for after a change
+#     wired  the wired build (K-line + CAN fake trucks) instead of Bluetooth
+# Writes tools/stress/build/results[_wired]/*.txt and prints a summary. Exit code 1 if
 # any check FAILs that isn't a known, reported finding (see KNOWN below).
 HERE="${0:A:h}"
-QUICK="${1:-}"
-R="$HERE/build/results"; mkdir -p "$R"
+QUICK=""; WIRED=""
+for a in "$@"; do case "$a" in quick) QUICK=1 ;; wired) WIRED=wired ;; *) echo "unknown option $a"; exit 1 ;; esac; done
+SUF=""; [[ -n "$WIRED" ]] && SUF="_wired"
+R="$HERE/build/results$SUF"; mkdir -p "$R"
 PROFILES=("$HERE"/../../FourRunnerDash/profiles/*.h(:t:r))
-for p in $PROFILES; do "$HERE/build.sh" $p > "$R/build_$p.log" 2>&1 || { echo "build failed: $p"; exit 1; }; done
+for p in $PROFILES; do "$HERE/build.sh" $p $WIRED > "$R/build_$p.log" 2>&1 || { echo "build failed: $p"; exit 1; }; done
 if [[ -n "$QUICK" ]]; then DAYS=2; FUZZ=500000; CYC=140; MIN=15; else DAYS=7; FUZZ=2000000; CYC=1000; MIN=60; fi
 run() {  # profile name scenario args...
   local p=$1 n=$2; shift 2
-  "$HERE/build/stress_$p" "$@" > "$R/${p}__$n.txt" 2>&1
+  "$HERE/build/stress_$p$SUF" "$@" > "$R/${p}__$n.txt" 2>&1
   echo "exit $?" >> "$R/${p}__$n.txt"
 }
 for p in $PROFILES; do
@@ -27,7 +31,7 @@ for p in $PROFILES; do
   wait
   for c in 0 1 2 3 4 5 6 7; do run $p nvs$c nvs --case $c & done
   mkdir -p "$R/render"; run $p render render "$R/render" &
-  run $p elmcrash elmcrash &
+  [[ -z "$WIRED" ]] && run $p elmcrash elmcrash &   # adapter text faults: Bluetooth only
   run $p trip trip &
   wait
 done

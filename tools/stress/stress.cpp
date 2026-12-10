@@ -16,6 +16,7 @@
 //   common: --seed N  --start-ms N (clock at power-on)  --log FILE (serial output)
 // Prints one RESULT line per check: PASS, FAIL (with the first example) or INFO.
 #include "sketch.cpp"
+#include "BluetoothSerial.h"   // the fake adapter below (also built for wired, unused there)
 #include <deque>
 #include <map>
 #include <random>
@@ -447,6 +448,288 @@ bool fakeBtConnect(const std::string &target, bool byAddress) {
 BTScanResults *fakeBtScan() { return &scanRes; }
 
 // =====================================================================
+//  Fake trucks on the wire (wired builds: OBD_LINK_WIRED)
+// =====================================================================
+// The dash's wired link (FourRunnerDash/src/wired) talks bytes and CAN frames to
+// these. Each request that reaches the "truck" is decoded back to the same
+// command text and answered by the same answer() as the Bluetooth adapter, so
+// both builds see one truck. The adapter's switches mean, for wired:
+//   ad.powered / ad.inRange false  the OBD cable is unplugged (no echo, no ECU)
+//   AD_SILENT                      the ECUs don't answer
+//   AD_SLOW                        late replies, some past the protocol limits
+//   AD_FUZZ                        corrupt frames: bad checksums, junk, broken ISO-TP
+#if OBD_LINK == OBD_LINK_WIRED
+static bool cablePlugged() { return ad.powered && ad.inRange; }
+static bool ecuAwake() { return cablePlugged() && truck.keyOn && !truck.ecuDead && ad.mode != AD_SILENT; }
+static bool fuzzNow() { return ad.mode == AD_FUZZ && irand(0, 99) < ad.fuzzPct; }
+
+// answer()'s ELM text back to the data bytes an ECU sends. false = no answer (NO DATA, ?)
+static bool textToBytes(const std::string &t, std::vector<uint8_t> &b) {
+  b.clear();
+  std::vector<std::string> lines; std::string cur;
+  for (char ch : t) { if (ch == '\r') { lines.push_back(cur); cur.clear(); } else if (ch != ' ') cur += ch; }
+  lines.push_back(cur);
+  bool multi = lines.size() > 1;
+  for (size_t i = 0; i < lines.size(); i++) {
+    std::string l = lines[i];
+    if (multi && i == 0 && l.size() <= 3) continue;          // byte count line
+    size_t c = l.find(':'); if (c != std::string::npos) l = l.substr(c + 1);
+    if (l.empty()) continue;
+    if (l.size() % 2 || l.find_first_not_of("0123456789ABCDEF") != std::string::npos) return false;
+    for (size_t k = 0; k < l.size(); k += 2) b.push_back((uint8_t)strtol(l.substr(k, 2).c_str(), nullptr, 16));
+  }
+  return !b.empty();
+}
+static std::string bytesHex(const uint8_t *d, int n) { std::string s; for (int i = 0; i < n; i++) s += hex2(d[i]); return s; }
+static long busReqs = 0;
+static std::vector<uint8_t> ecuAnswer(const std::string &cmd, const std::string &hdr) {
+  ad.header = hdr; ad.spaces = false;
+  ad.cmds++; ad.cmdCount[cmd]++; lastCmd = cmd; busReqs++;
+  checkCommand(cmd);                                   // the read-only rule, on what reached the truck
+  int lat; std::vector<uint8_t> b;
+  if (!textToBytes(answer(cmd, lat), b)) b.clear();
+  return b;
+}
+
+// ---- K-line truck: ISO 9141-2, keywords 08 08, engine ECU at address 10 ----
+struct FakeKLine : wired::KLinePort {
+  bool uart = false, tx = true;
+  std::vector<std::pair<uint64_t, bool>> edges;        // TX levels while the UART is off
+  struct B { uint64_t at; uint8_t v; };
+  std::deque<B> rx;                                    // what the dash's RX pin will see
+  enum { K_IDLE, K_WAIT_INV, K_ON } st = K_IDLE;
+  uint64_t invFrom = 0, invTo = 0, lastUs = 0, replyEndUs = 0, reqLastUs = 0, reqFirstUs = 0;
+  std::vector<uint8_t> req;
+  long wakes = 0, wakeOk = 0;
+  const uint8_t KW1 = 0x08, KW2 = 0x08;
+
+  void uartEnd() override { uart = false; tx = true; edges.clear(); edges.push_back({ simUs, true }); }
+  void txLevel(bool h) override {
+    if (uart) uartEnd();
+    if (h != tx) edges.push_back({ simUs, h });
+    tx = h;
+  }
+  bool levelAt(uint64_t t) { bool l = true; for (auto &e : edges) { if (e.first > t) break; l = e.second; } return l; }
+  void uartBegin(uint32_t baud) override {
+    if (baud != 10400) fail("wired: K-line runs at 10400 baud", fmt("%u", baud));
+    uart = true; rx.clear(); req.clear();
+    // Decode what the dash bit-banged since the UART went off
+    uint64_t t0 = 0; size_t k = 0;
+    for (; k < edges.size(); k++) if (!edges[k].second) { t0 = edges[k].first; break; }
+    if (k == edges.size()) return;
+    uint64_t idle = t0 - edges[0].first;
+    uint64_t lowUs = (k + 1 < edges.size() ? edges[k + 1].first : simUs) - t0;
+    wakes++;
+    st = K_IDLE;
+    if (lowUs < 100000) {                              // KWP fast init (25 ms low): this truck is ISO 9141 only
+      if (lowUs < 24000 || lowUs > 26000) fail("wired: fast init low time 25 ms", fmt("%.1f ms", lowUs / 1000.0));
+      return;
+    }
+    const char *k5 = "wired: 5-baud wake-up timing (W5 idle >= 300 ms, 200 ms bits)";
+    if (idle < 300000) fail(k5, fmt("idle %.0f ms before the address", idle / 1000.0));
+    uint64_t sinceStart = simUs - t0;
+    if (sinceStart < 1790000 || sinceStart > 1830000) fail(k5, fmt("UART on %.0f ms after the start bit (want ~1800)", sinceStart / 1000.0));
+    if (levelAt(t0 + 100000)) { fail(k5, "start bit not low"); return; }
+    int addr = 0;
+    for (int i = 0; i < 8; i++) if (levelAt(t0 + 200000ull * (i + 1) + 100000)) addr |= 1 << i;
+    if (addr != 0x33) { fail("wired: 5-baud address is 0x33", fmt("0x%02X", addr)); return; }
+    if (!ecuAwake()) return;
+    uint64_t stopEnd = t0 + 2000000;
+    uint64_t t = stopEnd + (uint64_t)irand(20, 300) * 1000;   // W1
+    rx.push_back({ t, 0x55 });
+    t += (uint64_t)irand(5, 20) * 1000;  rx.push_back({ t, KW1 });   // W2
+    t += (uint64_t)irand(1, 20) * 1000;  rx.push_back({ t, KW2 });   // W3
+    st = K_WAIT_INV; invFrom = t + 25000; invTo = t + 50000;         // W4
+  }
+  void write(uint8_t b) override {
+    if (!uart) return;
+    service();
+    if (cablePlugged()) rx.push_back({ simUs + 1000, b });           // the transceiver's echo
+    if (!ecuAwake()) { st = K_IDLE; return; }
+    if (st == K_WAIT_INV) {
+      if (b == (uint8_t)~KW2 && simUs >= invFrom && simUs <= invTo) {
+        uint64_t t = simUs + (uint64_t)irand(25, 50) * 1000;
+        rx.push_back({ t, (uint8_t)~0x33 });
+        st = K_ON; lastUs = replyEndUs = t; wakeOk++;
+      } else {
+        fail("wired: ~KW2 sent within W4 (25-50 ms)", fmt("byte %02X at %+.1f ms", b, (simUs - (invFrom - 25000)) / 1000.0));
+        st = K_IDLE;
+      }
+      return;
+    }
+    if (st != K_ON) return;
+    if (simUs - lastUs > 5000000) { st = K_IDLE; return; }           // the ECU dropped the session
+    if (!req.empty() && simUs - reqLastUs > 20000) req.clear();       // P4 max 20 ms: a new message
+    if (req.empty()) reqFirstUs = simUs;
+    req.push_back(b); reqLastUs = lastUs = simUs;
+  }
+  void reply(const std::vector<uint8_t> &data, uint64_t t, uint8_t src = 0x10) {
+    std::vector<uint8_t> f = { 0x48, 0x6B, src };
+    f.insert(f.end(), data.begin(), data.end());
+    f.push_back(wired::kSum(f.data(), (int)f.size()));
+    for (size_t i = 0; i < f.size(); i++) rx.push_back({ t + i * 1000, f[i] });
+    replyEndUs = lastUs = std::max(replyEndUs, t + f.size() * 1000);
+  }
+  void process() {
+    std::vector<uint8_t> r = req; req.clear();
+    const char *k = "wired: K-line requests are 68 6A F1 + data + checksum";
+    if (r.size() < 5 || r[0] != 0x68 || r[1] != 0x6A || r[2] != 0xF1 || wired::kSum(r.data(), (int)r.size() - 1) != r.back()) {
+      fail(k, "sent " + bytesHex(r.data(), (int)r.size()));
+      return;
+    }
+    // P3: the request's first byte >= 55 ms after the ECU's last byte (only judged when
+    // the ECU itself kept to the timings)
+    if (ad.mode == AD_NORMAL && replyEndUs && reqFirstUs + 1000 < replyEndUs + 55000)
+      fail("wired: K-line waits P3 >= 55 ms between requests", fmt("%.1f ms", ((double)reqFirstUs - (double)replyEndUs) / 1000.0));
+    std::vector<uint8_t> data = ecuAnswer(bytesHex(r.data() + 3, (int)r.size() - 4), "686AF1");
+    if (data.empty()) return;                                        // unsupported: the ECU stays silent
+    uint64_t t = reqLastUs + (uint64_t)irand(25, 45) * 1000;         // P2
+    if (ad.mode == AD_SLOW) t += (uint64_t)irand(0, 600) * 1000;
+    if (fuzzNow()) {
+      switch (irand(0, 8)) {
+        case 0: { reply(data, t); rx[rx.size() - 1 - irand(0, (int)data.size())].v ^= (uint8_t)(1 << irand(0, 7)); return; }   // bit flip
+        case 1: { reply(data, t); rx.pop_back(); return; }                                   // checksum lost
+        case 2: { int n = irand(1, 300); for (int i = 0; i < n; i++) rx.push_back({ t + i * 1000, (uint8_t)irand(0, 255) }); return; }
+        case 3: { reply(data, t); reply(data, replyEndUs + 3000); return; }                  // said twice
+        case 4: { reply(data, t); rx.push_back({ replyEndUs + 1000, (uint8_t)irand(0, 255) }); return; }   // trailing junk
+        case 5: { reply(data, t); for (size_t i = rx.size() - 2; i < rx.size(); i++) rx[i].at += 40000; return; }  // gap mid-frame
+        case 6: { reply({ 0x7F, data[0] == 0x41 ? (uint8_t)0x01 : data[0], 0x78 }, t); reply(data, replyEndUs + (uint64_t)irand(50, 900) * 1000); return; }   // response pending
+        case 7: { reply(data, t); reply(data, replyEndUs + 2000, 0x18); return; }           // a second ECU answers too
+        default: { std::vector<uint8_t> d2 = data; d2.resize(irand(1, (int)d2.size())); reply(d2, t); return; }   // short frame, valid checksum
+      }
+    }
+    reply(data, t);
+  }
+  void service() {
+    if (!cablePlugged()) { rx.clear(); req.clear(); st = K_IDLE; return; }
+    if (st == K_ON && !req.empty() && simUs - reqLastUs >= 12000) process();
+  }
+  int available() override {
+    service();
+    if (!uart) { while (!rx.empty() && rx.front().at <= simUs) rx.pop_front(); return 0; }
+    int n = 0; for (auto &b : rx) { if (b.at > simUs) break; n++; }
+    return n;
+  }
+  int read() override {
+    service();
+    if (!uart || rx.empty() || rx.front().at > simUs) return -1;
+    uint8_t v = rx.front().v; rx.pop_front(); return v;
+  }
+};
+
+// ---- CAN truck: engine ECU 7E0/7E8, transmission 7E1/7E9, ISO-TP, 500 kbit ----
+struct FakeCan : wired::CanPort {
+  bool on = false; int tec = 0;
+  struct F { uint64_t at; uint32_t id; uint8_t n; uint8_t d[8]; };
+  std::deque<F> rx;
+  std::vector<uint8_t> mf; uint32_t mfSrc = 0; size_t mfPos = 0; bool mfWaitFc = false; bool mfSkip = false;
+  long noAck = 0, restarts = 0;
+
+  bool start() override { on = true; tec = 0; rx.clear(); mfWaitFc = false; restarts++; return true; }
+  void stop() override { on = false; rx.clear(); mfWaitFc = false; }
+  bool healthy() override { return on && tec < 128; }
+  void push(uint64_t t, uint32_t id, std::vector<uint8_t> d) {
+    F f{ t, id, 8, {} };
+    d.resize(8, 0x00);
+    memcpy(f.d, d.data(), 8);
+    // keep arrival order
+    auto it = rx.end();
+    while (it != rx.begin() && (it - 1)->at > t) --it;
+    rx.insert(it, f);
+  }
+  void isoTp(uint32_t src, const std::vector<uint8_t> &data, uint64_t t) {
+    if (data.size() <= 7) {
+      std::vector<uint8_t> f = { (uint8_t)data.size() }; f.insert(f.end(), data.begin(), data.end());
+      push(t, src, f);
+      return;
+    }
+    std::vector<uint8_t> f = { (uint8_t)(0x10 | (data.size() >> 8)), (uint8_t)data.size() };
+    f.insert(f.end(), data.begin(), data.begin() + 6);
+    push(t, src, f);
+    mf = data; mfSrc = src; mfPos = 6; mfWaitFc = true;
+  }
+  void consecutive(uint64_t t) {
+    int sn = 1;
+    while (mfPos < mf.size()) {
+      std::vector<uint8_t> f = { (uint8_t)(0x20 | (sn & 15)) };
+      for (int i = 0; i < 7 && mfPos < mf.size(); i++) f.push_back(mf[mfPos++]);
+      bool drop = mfSkip && sn == 1;
+      if (!drop) push(t, mfSrc, f);
+      t += 1000; sn++;
+    }
+    mfWaitFc = false; mfSkip = false;
+  }
+  bool send(uint32_t id, const uint8_t *d, uint8_t n) override {
+    if (!on) return false;
+    if (n != 8) fail("wired: CAN frames are 8 bytes (ISO 15765-4)", fmt("DLC %d", n));
+    bool ack = TRUCK_CAN && cablePlugged() && truck.keyOn;            // key off: every module asleep
+    if (!ack) { noAck++; tec = std::min(255, tec + 128); return true; }   // queued, never acknowledged
+    tec = std::max(0, tec - 1);
+    if (!ecuAwake()) return true;
+    if ((d[0] >> 4) == 3) {                                          // flow control from the dash
+      if (!mfWaitFc) return true;
+      if (id != mfSrc - 8) { fail("wired: CAN flow control goes to the replying ECU (id - 8)", fmt("FC to %03X for %03X", id, mfSrc)); return true; }
+      consecutive(simUs + (uint64_t)irand(1, 5) * 1000);
+      return true;
+    }
+    if (id != 0x7DF && id != 0x7E0) { fail("wired: CAN requests go to 7DF or 7E0", fmt("%03X", id)); return true; }
+    if ((d[0] >> 4) != 0 || (d[0] & 15) == 0 || (d[0] & 15) > 7) { fail("wired: CAN requests are single frames", bytesHex(d, 8)); return true; }
+    std::string cmd = bytesHex(d + 1, d[0] & 15);
+    std::vector<uint8_t> data = ecuAnswer(cmd, id == 0x7E0 ? "7E0" : "7DF");
+    uint64_t t = simUs + (uint64_t)irand(5, 30) * 1000;
+    if (ad.mode == AD_SLOW) t += (uint64_t)irand(0, 400) * 1000;
+    // The transmission ECU answers "all ECUs" PID-support requests too, as on real trucks
+    if (id == 0x7DF && cmd == "0100") push(t + 2000, 0x7E9, { 0x06, 0x41, 0x00, 0x98, 0x18, 0x00, 0x01 });
+    if (data.empty()) return true;
+    if (fuzzNow()) {
+      switch (irand(0, 7)) {
+        case 0: { std::vector<uint8_t> f(8); for (auto &x : f) x = (uint8_t)irand(0, 255); push(t, 0x7E8, f); return true; }   // garbage PCI
+        case 1: { push(t, 0x7E8, { (uint8_t)irand(8, 15), 0x41 }); return true; }        // impossible SF length
+        case 2: { push(t, 0x7E8, { 0x03, 0x7F, d[1], 0x78 }); isoTp(0x7E8, data, t + (uint64_t)irand(50, 900) * 1000); return true; }   // pending
+        case 3: { push(t, 0x7E8, { 0x1F, 0xFF, 0x61, 0xD9 }); return true; }              // first frame claiming 4095 bytes
+        case 4: { push(t, 0x7E8, { 0x21, 1, 2, 3, 4, 5, 6, 7 }); isoTp(0x7E8, data, t + 2000); return true; }   // stray CF first
+        case 5: { mfSkip = true; isoTp(0x7E8, data, t); return true; }                    // a CF goes missing
+        case 6: { for (int i = 0; i < irand(1, 20); i++) push(t + i * 200, (uint32_t)irand(0x100, 0x7FF), { (uint8_t)irand(0, 255), (uint8_t)irand(0, 255) }); isoTp(0x7E8, data, t + 5000); return true; }   // bus traffic
+        default: { isoTp(0x7E8, data, t); isoTp(0x7E8, data, t + 3000); return true; }    // said twice
+      }
+    }
+    isoTp(0x7E8, data, t);
+    return true;
+  }
+  bool receive(uint32_t &id, uint8_t *d, uint8_t &n) override {
+    if (!on) return false;
+    if (!cablePlugged()) { rx.clear(); return false; }
+    if (rx.empty() || rx.front().at > simUs) return false;
+    F f = rx.front(); rx.pop_front();
+    id = f.id; n = f.n; memcpy(d, f.d, 8);
+    return true;
+  }
+};
+
+// Battery volts through the wired board's divider (WIRED_VBAT_PIN), from the truck model
+uint32_t analogReadMilliVolts(int pin) {
+  if (pin != WIRED_VBAT_PIN) return 0;
+  return (uint32_t)(model(P_VOLTS, nowS() - truck.keyOnAt) * 1000 / WIRED_VBAT_RATIO);
+}
+static FakeKLine fakeK;
+static FakeCan fakeC;
+wired::KLinePort &kPort = fakeK;
+wired::CanPort   &cPort = fakeC;
+// Requests the dash tried to put on the wire (answered or not)
+static long linkRequests() { return obdLink.busRequests; }
+static void wiredReport() {
+  info(fmt("wired: %ld bus requests, %ld refused by the allowlist; K-line wake-ups %ld (%ld answered); CAN restarts %ld, unacknowledged frames %ld",
+           obdLink.busRequests, obdLink.blocked, fakeK.wakes, fakeK.wakeOk, fakeC.restarts, fakeC.noAck));
+  if (obdLink.blocked) fail("read-only: the dash never asks for anything outside the allowlist", fmt("%ld refused", obdLink.blocked));
+  else pass("read-only: the dash never asks for anything outside the allowlist");
+}
+#else
+static long linkRequests() { return ad.cmds; }
+static void wiredReport() {}
+uint32_t analogReadMilliVolts(int) { return 0; }
+#endif
+
+// =====================================================================
 //  Touch
 // =====================================================================
 struct Tap { double t; int x, y; double hold; };
@@ -537,7 +820,9 @@ static bool isKnown(const std::string &check) {
   return check == "trend: no 'C in ~N min' on flat, noisy or falling temps";   // finding L2
 }
 
+static void wiredReport();
 static void report(const char *scenario) {
+  wiredReport();
   printf("SCENARIO %s profile=%s sim=%.1fh loops=%ld cmds=%ld bt_connects=%ld/%ld\n", scenario, PROFILE_NAME,
          nowS() / 3600, loops, ad.cmds, btConnectOk, btConnects);
   pass("watchdog: never more than WATCHDOG_S between feeds");
@@ -852,11 +1137,11 @@ static void scnParked() {
   recovers(120, "first connect");
   keyOff();
   runFor(60);
-  long c0 = ad.cmds; double t0 = nowS();
+  long c0 = linkRequests(); double t0 = nowS();
   long w0 = 0; for (auto &kv : nvs.writes) w0 += kv.second;
   runFor(4 * 3600);
   long w1 = 0; for (auto &kv : nvs.writes) w1 += kv.second;
-  double perHour = (ad.cmds - c0) / ((nowS() - t0) / 3600);
+  double perHour = (linkRequests() - c0) / ((nowS() - t0) / 3600);
   info(fmt("parked 4 h, key off: %.0f adapter requests per hour, %ld flash writes, status '%s', backlight duty %d",
            perHour, w1 - w0, shownStatus.c_str(), backlight));
   pass("parked: runs 4 h key-off without faults");

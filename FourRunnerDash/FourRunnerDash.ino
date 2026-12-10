@@ -29,7 +29,6 @@
 */
 
 #include <esp_arduino_version.h>
-#include <BluetoothSerial.h>
 #include "src/ELMduino/ELMduino.h"   // ELMduino 3.4.1 with two crash fixes (src/ELMduino/ELMduino.cpp)
 #include <Arduino_GFX_Library.h>
 #include <SPI.h>
@@ -54,8 +53,26 @@
 #define HERO_TRANS_COOLANT 0  // trans temp + coolant
 #define HERO_COOLANT_VOLTS 1  // coolant + battery volts, for trucks with no trans temp
 
+// How the dash reaches the truck (OBD_LINK). Bluetooth to an ELM327-type adapter
+// (VP11) is for test units and DIY builds; wired (K-line + CAN through the
+// carrier board, Bluetooth off) is for sold units. See src/wired/.
+#define OBD_LINK_BT       0
+#define OBD_LINK_WIRED    1
+
 #if __has_include("local_config.h")
 #include "local_config.h"
+#endif
+
+#ifndef OBD_LINK
+#define OBD_LINK           OBD_LINK_BT
+#endif
+#if OBD_LINK == OBD_LINK_WIRED
+#include "src/wired/wired_elm.h"
+#ifndef HAKARI_HOST
+#include "src/wired/esp32_ports.h"
+#endif
+#else
+#include <BluetoothSerial.h>
 #endif
 
 // Firmware version: bump it for every release (shown on INFO and sent over USB
@@ -136,6 +153,33 @@ const char *OBD_NAMES[] = { "OBDII", "OBD2", "VEEPEAK", "OBDLINK*" };
 #define OBD_MAC_BYTES      { 0x00, 0x1D, 0xA5, 0x00, 0x00, 0x00 }
 #endif
 uint8_t OBD_MAC[6] = OBD_MAC_BYTES;
+
+// Wired link pins (OBD_LINK_WIRED). CYD defaults: GPIO 22 and 27 are free outputs,
+// 35 is input-only. One RX pin serves both transceivers (wired-AND through
+// Schottky diodes with a pull-up); only one protocol is ever active at a time.
+#ifndef WIRED_KLINE_TX_PIN
+#define WIRED_KLINE_TX_PIN 22
+#endif
+#ifndef WIRED_CAN_TX_PIN
+#define WIRED_CAN_TX_PIN   27
+#endif
+#ifndef WIRED_RX_PIN
+#define WIRED_RX_PIN       35
+#endif
+// Battery volts at the OBD port through a divider (-1 = no divider on this board).
+// WIRED_VBAT_RATIO = (R1 + R2) / R2.
+#ifndef WIRED_VBAT_PIN
+#define WIRED_VBAT_PIN     -1
+#endif
+#ifndef WIRED_VBAT_RATIO
+#define WIRED_VBAT_RATIO   5.7
+#endif
+// Does the link report battery volts (ATRV)? An ELM327 adapter does.
+#if OBD_LINK == OBD_LINK_WIRED && WIRED_VBAT_PIN < 0
+#define LINK_HAS_VBAT      0
+#else
+#define LINK_HAS_VBAT      1
+#endif
 
 // Units shown on the very first power-on. After that, INFO > UNITS switches them
 // and the choice is remembered. Alarms and saved values always work in °C and km.
@@ -393,7 +437,19 @@ static_assert(sizeof(HEADER_TITLE) <= 12, "HEADER_TITLE is longer than 11 charac
 // =====================================================================
 //  Globals
 // =====================================================================
+#if OBD_LINK == OBD_LINK_WIRED
+float wiredVbat();   // below, with the other link helpers
+#ifndef HAKARI_HOST
+wired::Esp32KLinePort kPort(Serial2, WIRED_RX_PIN, WIRED_KLINE_TX_PIN);
+wired::Esp32CanPort   cPort(WIRED_CAN_TX_PIN, WIRED_RX_PIN);
+#else
+extern wired::KLinePort &kPort;   // the stress harness's fake trucks
+extern wired::CanPort   &cPort;
+#endif
+wired::WiredElm obdLink(kPort, cPort, wiredVbat);
+#else
 BluetoothSerial SerialBT;
+#endif
 ELM327 elm;
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, TFT_CS, TFT_SCK, TFT_MOSI, TFT_MISO, HSPI);
@@ -1201,8 +1257,8 @@ void fullRedraw() {
 void updateStatus() {
   String s;
   uint16_t c;
-  if (conn == CS_BT_CONNECTING)      { s = "BT CONNECTING...";   c = C_WARN; }
-  else if (conn == CS_ELM_INIT)      { s = "ADAPTER INIT...";    c = C_WARN; }
+  if (conn == CS_BT_CONNECTING)      { s = OBD_LINK == OBD_LINK_WIRED ? "STARTING..." : "BT CONNECTING...";   c = C_WARN; }
+  else if (conn == CS_ELM_INIT)      { s = OBD_LINK == OBD_LINK_WIRED ? "OBD INIT..." : "ADAPTER INIT...";    c = C_WARN; }
   else if (keyOffQuiet())            { s = "KEY OFF?";           c = C_DIM; }
   else if (!ecuSeen)                 { s = "WAITING FOR ECU";    c = C_WARN; }
   else if (consecutiveFails >= 6)    { s = "ECU NOT RESPONDING"; c = C_CRIT; }
@@ -1241,6 +1297,7 @@ void splash(const String &line1, const String &line2) {
 // =====================================================================
 //  Connection
 // =====================================================================
+#if OBD_LINK == OBD_LINK_BT
 // Does a Bluetooth name look like our OBD adapter? Exact match ignoring capitals,
 // so "OBDii" counts but a music transmitter never does.
 // A name in OBD_NAMES ending in * matches any name starting with it.
@@ -1397,6 +1454,29 @@ void listNearby() {
     if (foundObdAddr.length() == 0 && isObdName(name.c_str())) foundObdAddr = addr;
   }
 }
+#endif  // OBD_LINK == OBD_LINK_BT
+
+// The link the ELMduino code talks through: Bluetooth to an adapter, or the
+// wired link's own ELM327-style interpreter (src/wired/wired_elm.h).
+#if OBD_LINK == OBD_LINK_WIRED
+// Battery volts at the OBD port (NAN on a board without the divider)
+float wiredVbat() {
+#if WIRED_VBAT_PIN >= 0
+  return analogReadMilliVolts(WIRED_VBAT_PIN) * WIRED_VBAT_RATIO / 1000.0f;
+#else
+  return NAN;
+#endif
+}
+Stream &obdStream() { return obdLink; }
+bool linkUp()       { return true; }          // the cable is the link
+void linkDrop()     { obdLink.close(); }
+const uint16_t ELM_TIMEOUT_MS = 6000;         // a K-line search can take ~4 s
+#else
+Stream &obdStream() { return SerialBT; }
+bool linkUp()       { return SerialBT.connected(); }
+void linkDrop()     { SerialBT.disconnect(); }
+const uint16_t ELM_TIMEOUT_MS = 4000;
+#endif
 
 // Reply buffer, in characters. 128 is ELMduino's default; a 21D9 reply comes in
 // several CAN frames (with "0:", "1:" line markers before it's joined), so the
@@ -1408,13 +1488,13 @@ const uint16_t ELM_PAYLOAD_LEN = 128;
 #endif
 
 bool initElm() {
-  splash("Adapter found", "Starting OBD link (K-line init can take ~5 s)");
+  splash(OBD_LINK == OBD_LINK_WIRED ? "Wired OBD" : "Adapter found", "Starting OBD link (K-line init can take ~5 s)");
   esp_task_wdt_reset();   // adapter init can block ~60 s worst case
   // protocol '0' = auto. The '99 4Runner uses ISO 9141-2, which auto finds.
   // begin() allocates the reply buffer every time it's called, so it runs once;
   // reconnects only re-run the adapter setup.
   bool ok;
-  if (!elmStarted) { ok = elm.begin(SerialBT, false, 4000, '0', ELM_PAYLOAD_LEN); elmStarted = true; }
+  if (!elmStarted) { ok = elm.begin(obdStream(), false, ELM_TIMEOUT_MS, '0', ELM_PAYLOAD_LEN); elmStarted = true; }
   else             ok = elm.initializeELM('0');
   if (!ok) {
     splash("Adapter not responding", "Retrying...");
@@ -1591,7 +1671,7 @@ bool extTransStep(int8_t st) {
 void pollStep() {
   if (!queryInFlight) {
     if (keyOffQuiet()) {                     // key-off probe: any ECU answer ends the quiet,
-      curPid = probeVoltsNext ? P_VOLTS : P_COOLANT;   // and 13.2 V or more (charging) does too
+      curPid = probeVoltsNext && LINK_HAS_VBAT ? P_VOLTS : P_COOLANT;   // and 13.2 V or more (charging) does too
       probeVoltsNext = !probeVoltsNext;
     }
     else pickNextPid();
@@ -2748,6 +2828,7 @@ String battText(uint16_t &c) {
 // The vehicle profile decides trans temp; FUEL_ECONOMY false turns MAF off.
 bool onTruck(PidId id) {
   if (id == P_COOLANT || id == P_RPM || id == P_SPEED) return true;
+  if (id == P_VOLTS && !LINK_HAS_VBAT) return false;   // wired board with no battery divider
   if (id == P_TRANS)  return TRANS_SOURCE != TRANS_NONE;
   if (id == P_TRANS2) return TRANS_SOURCE == TRANS_TOYOTA_EXT && (!protoKnown || extTrans);
   if (id == P_MAF || id == P_ECON || id == P_TRIPECON) {
@@ -3561,12 +3642,14 @@ void setup() {
   ts.begin(touchSPI);
   ts.setRotation(DISPLAY_ROTATION);
 
+#if OBD_LINK == OBD_LINK_BT
   // Start Bluetooth Classic as master (we connect to the adapter)
   SerialBT.begin("4Runner-Dash", true);
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
   SerialBT.setPin(OBD_BT_PIN, strlen(OBD_BT_PIN));
 #else
   SerialBT.setPin(OBD_BT_PIN);
+#endif
 #endif
 
   // Freeze protection: if loop() stops for WATCHDOG_S, the ESP32 restarts itself.
@@ -3635,6 +3718,10 @@ void loop() {
 
   switch (conn) {
     case CS_BT_CONNECTING:
+#if OBD_LINK == OBD_LINK_WIRED
+      conn = CS_ELM_INIT; elmInitFails = 0;   // nothing to pair: straight to the OBD start-up
+      return;
+#else
       if (pickUntilMs) {                       // pick list up: wait for a tap
         if ((int32_t)(pickUntilMs - millis()) > 0) { pickStep(); return; }
         pickUntilMs = 0;
@@ -3645,10 +3732,13 @@ void loop() {
         if (connectBluetooth()) { conn = CS_ELM_INIT; elmInitFails = 0; }
       }
       return;
+#endif
 
     case CS_ELM_INIT:
       if (initElm()) {
+#if OBD_LINK == OBD_LINK_BT
         rememberAdapter(candidateAddr);        // it answered as an OBD adapter
+#endif
         resetReadings();
         conn = CS_RUNNING;
         nextPendingCheckMs = millis() + PENDING_FIRST_S * 1000UL;
@@ -3657,8 +3747,8 @@ void loop() {
       } else {
         delay(2000);
         // Not an OBD adapter (or not answering): after 3 tries, drop it and search again
-        if (!SerialBT.connected() || ++elmInitFails >= 3) {
-          SerialBT.disconnect();
+        if (!linkUp() || ++elmInitFails >= 3) {
+          linkDrop();
           conn = CS_BT_CONNECTING;
           lastConnAttempt = 0;
         }
@@ -3666,7 +3756,7 @@ void loop() {
       return;
 
     case CS_RUNNING:
-      if (!SerialBT.connected()) {
+      if (!linkUp()) {
         conn = CS_BT_CONNECTING;
         lastConnAttempt = 0;
         resetReadings();
