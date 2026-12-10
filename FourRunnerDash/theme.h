@@ -39,12 +39,3 @@
 #define HEADER_TITLE  "4RUNNER"   // name at top left (capitals, up to 11 characters)
 #endif
 
-// --- Connection screen title -----------------------------------------
-// Vehicle profiles for other trucks set a plain title (the chrome lettering spells 4RUNNER).
-#ifndef TITLE_STYLE
-#define TITLE_STYLE   0                // 0 = chrome 4RUNNER lettering, 1 = plain text
-#endif
-#ifndef TITLE_TEXT
-#define TITLE_TEXT    "4RUNNER DASH"   // plain-text title (TITLE_STYLE 1, or if memory is short)
-#endif
-#define SUBTITLE_TEXT "D  A  S  H"     // line under the chrome lettering

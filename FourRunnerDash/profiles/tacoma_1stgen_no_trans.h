@@ -12,12 +12,6 @@
 #ifndef HEADER_TITLE
 #define HEADER_TITLE   "TACOMA"       // top left of the screen, up to 11 characters
 #endif
-#ifndef TITLE_STYLE
-#define TITLE_STYLE    1               // plain-text title on the connection screens
-#endif
-#ifndef TITLE_TEXT
-#define TITLE_TEXT     "TACOMA DASH"
-#endif
 #ifndef TRANS_SOURCE
 #define TRANS_SOURCE   TRANS_NONE
 #endif

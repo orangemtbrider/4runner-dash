@@ -56,9 +56,6 @@ FIELDS = [
     ("BUTTON_RADIUS", "int", "Button corners", "0 = square", "Shapes", {"min": 0, "max": 14, "default": 6, "unit": "px"}),
     ("HEADER_LINE", "bool", "Line under header", "", "Shapes", {"default": 0}),
     ("HEADER_TITLE", "text", "Name at top left", "Capitals, numbers and . - + / % : ( ) ? ! ' ~ ,", "Header", {"default": "4RUNNER", "maxchars": 11, "charset": "smallfont"}),
-    ("TITLE_STYLE", "choice", "Title style", "Connecting screen", "Title screen", {"choices": [[0, "Chrome lettering"], [1, "Plain text"]], "default": 0}),
-    ("SUBTITLE_TEXT", "text", "Line under chrome title", "", "Title screen", {"default": "D  A  S  H", "maxchars": 26}),
-    ("TITLE_TEXT", "text", "Plain title", "Used with Plain text style", "Title screen", {"default": "4RUNNER DASH", "maxchars": 17, "nonempty": True}),
 ]
 KEYS = [f[0] for f in FIELDS]
 FIELD = {f[0]: f for f in FIELDS}
@@ -264,16 +261,6 @@ def theme_text(v):
 #ifndef HEADER_TITLE
 #define HEADER_TITLE  {s('HEADER_TITLE')}   // name at top left (capitals, up to 11 characters)
 #endif
-
-// --- Connection screen title -----------------------------------------
-// Vehicle profiles for other trucks set a plain title (the chrome lettering spells 4RUNNER).
-#ifndef TITLE_STYLE
-#define TITLE_STYLE   {v['TITLE_STYLE']}                // 0 = chrome 4RUNNER lettering, 1 = plain text
-#endif
-#ifndef TITLE_TEXT
-#define TITLE_TEXT    {s('TITLE_TEXT')}   // plain-text title (TITLE_STYLE 1, or if memory is short)
-#endif
-#define SUBTITLE_TEXT {s('SUBTITLE_TEXT')}     // line under the chrome lettering
 """
 
 
