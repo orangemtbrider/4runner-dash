@@ -327,6 +327,11 @@ static std::string answer(const std::string &c, int &latencyMs) {
   }
   if (c == "03" || c == "07") {
     std::string h = c == "03" ? "43" : "47", s = h;
+    if (TRUCK_CAN) {                       // CAN (ISO 15765): a count byte after 43/47, no padding
+      s += hex2((int)truck.codes03.size());
+      for (auto &cd : truck.codes03) s += cd.second;
+      return sp(s);
+    }
     int n = 0;
     for (auto &cd : truck.codes03) { if (n == 3) break; s += cd.second; n++; }
     while (n++ < 3) s += "0000";

@@ -32,3 +32,9 @@ grep -oE '"(0[1-9A-F]|2[0-9A-F])[0-9A-F]{0,12}"' "$SKETCH" | sort -u | sed 's/$/
 c++ -std=c++17 -Wall -DHAKARI_HOST -I "$HERE/../tools/stress/stubs" -I "$W" -I "$BUILD" \
   -o "$BUILD/test_wired" "$HERE/test_wired.cpp" "$W/kline.cpp" "$W/can_isotp.cpp" "$W/wired_elm.cpp"
 "$BUILD/test_wired"
+
+# Trans byte-layout self-check and the learned thermostat threshold
+for t in trans_check thermo_learn; do
+  c++ -std=c++17 -Wall -I "$HERE/../FourRunnerDash" -o "$BUILD/test_$t" "$HERE/../tools/test/${t}_test.cpp"
+  "$BUILD/test_$t"
+done

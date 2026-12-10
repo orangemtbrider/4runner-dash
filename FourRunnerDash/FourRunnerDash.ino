@@ -1777,6 +1777,7 @@ void extColdCheck() {
     rd[P_TRANS].valid = rd[P_TRANS2].valid = false;    // nothing shown from the old layout
     rd[P_TRANS].shownText = rd[P_TRANS2].shownText = "";
     tripMaxTrans = NO_TEMP;                        // trip max and trend may hold old-layout values
+    tripCur.maxTrans = NO_TEMP;                    // and so may the TRIP page's hottest trans
     breakPairs(P_TRANS);
     trCount = 0; trendDir = 0; minsToHot = -1;
     if (page == PAGE_MAIN || page == PAGE_FUEL) drawPage(true);   // labels: TRANS? -> TRANS
