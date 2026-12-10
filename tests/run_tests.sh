@@ -18,7 +18,7 @@ grep -E '^(float cToF|float kmToMi|long metresToUnits|long kmToUnits|const float
 for f in '^String decodeDtc' '^uint8_t hexByte' '^String replyHex' '^bool parseCodes' '^bool clearConfirmed' \
          '^bool maskHasPid' '^bool hexAfter' '^bool parseVolts' '^int decodeReply' '^float slopePerMin' '^bool newPress' '^String nearbyLine' '^bool isObdName' '^int pickRowAt' \
          '^uint16_t blend565' '^const SGlyph \*glyphFor' '^int smoothWidth' '^void rainbowRGB' \
-         '^int decodeToyotaExt' '^bool isCan11'; do
+         '^int decodeToyotaExt' '^bool isCan11' '^bool isCanAny'; do
   awk "/$f/,/^}/" "$SKETCH" >> "$BUILD/fns.inc"
 done
 cp "$HERE/test_dash_logic.cpp" "$HERE/../FourRunnerDash/font_smooth.h" "$BUILD/"

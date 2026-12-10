@@ -234,6 +234,10 @@ uint8_t OBD_MAC[6] = OBD_MAC_BYTES;
 // To turn it on for your own dash, put this in local_config.h:
 //   #define BOOT_ANIMATION true
 // Never runs after a freeze restart.
+//
+// Custom boot video instead: render one on a Mac with tools/bootvideo/render.py
+// (--install puts boot_video_data.h in this folder, not shared). When that file
+// is here, the video plays at power-on in place of the emblem.
 #ifndef BOOT_ANIMATION
 #define BOOT_ANIMATION     false
 #endif
@@ -421,6 +425,13 @@ uint8_t OBD_MAC[6] = OBD_MAC_BYTES;
 #include "theme.h"
 #include "font_smooth.h"   // smooth number/label font (tools/make_font.py)
 static_assert(sizeof(HEADER_TITLE) <= 12, "HEADER_TITLE is longer than 11 characters");
+#if __has_include("boot_video_data.h")
+#include "boot_video_data.h"     // this dash's boot video (tools/bootvideo/render.py)
+#include "boot_player.h"
+#define HAVE_BOOT_VIDEO    1
+#else
+#define HAVE_BOOT_VIDEO    0
+#endif
 
 // =====================================================================
 //  Globals
@@ -535,7 +546,7 @@ const PidId POLL_MAIN[]  = { P_RPM, P_COOLANT, P_SPEED, P_RPM, P_VOLTS, P_IAT, P
 #else
 const PidId POLL_MAIN[]  = { P_RPM, P_TRANS, P_SPEED, P_RPM, P_COOLANT, P_VOLTS, P_RPM, P_IAT };
 #endif
-const PidId POLL_FUEL[]  = { P_STFT1, P_STFT2, P_TRANS, P_LTFT1, P_SPEED, P_MAF, P_LTFT2, P_COOLANT, P_TPS, P_LOAD, P_MAF };
+const PidId POLL_FUEL[]  = { P_STFT1, P_STFT2, P_TRANS, P_LTFT1, P_SPEED, P_MAF, P_LTFT2, P_COOLANT, P_TPS, P_LOAD, P_MAF, P_VOLTS };   // volts: key-off check
 const PidId POLL_CODES[] = { P_TRANS, P_SPEED, P_COOLANT, P_RPM, P_SPEED, P_VOLTS };   // also MAINT
 
 uint8_t pollIndex = 0;
@@ -650,6 +661,8 @@ bool unitMi = USE_MPH;
 // reports an 11-bit CAN protocol; other protocols get mode 01 PID B4 instead.
 bool    protoKnown = false;        // ATDPN asked since this connection
 bool    extTrans   = false;        // use the 21D9 request for trans temp
+uint32_t protoRetryAt = 0;          // ATDPN didn't name a protocol: ask again after this
+bool    canProto   = false;        // adapter is on CAN (ISO 15765): code replies carry a count byte
 uint8_t extStep    = 0;            // 0 idle, 1 header set, 2 request sent, 3 header restored
 int     extGot     = 0;            // result of the 21D9 reply, held until the header is back
 float   extPan = 0, extTc = 0;
@@ -1487,6 +1500,8 @@ void resetReadings() {
   engineRunSince = 0;
   protoKnown = false;
   extTrans = false;
+  canProto = false;
+  protoRetryAt = millis();
   extStep = 0;
   lastMafMs = 0;
   lastEcuOkMs = millis();       // key-off silence is counted from the (re)connect
@@ -1729,10 +1744,38 @@ String replyHex(const char *payload) {
   return hex;
 }
 
-bool parseCodes(const char *payload, const char *frameId, String *out, int &count) {
+// On CAN (ISO 15765) the reply is "43 NN" then NN codes, 2 bytes each, so the
+// count byte must be skipped: "43 01 01 33" is P0133 and "43 00" is no codes. A
+// reply from two ECUs is two such groups. can=false keeps the ISO 9141 frames above.
+bool parseCodesCan(const String &hex, const char *frameId, String *out, int &count) {
+  bool found = false;
+  unsigned i = 0;
+  while (i + 4 <= hex.length()) {
+    if (hex.substring(i, i + 2) == frameId) {
+      unsigned n = hexByte(hex, i + 2);
+      i += 4;
+      if (i + 4 * n > hex.length()) return false;   // cut off: not a whole answer
+      found = true;
+      for (unsigned k = 0; k < n; k++, i += 4) {
+        uint8_t a = hexByte(hex, i), b = hexByte(hex, i + 2);
+        if ((a | b) == 0) continue;
+        String code = decodeDtc(a, b);
+        bool dup = false;
+        for (int d = 0; d < count; d++) if (out[d] == code) dup = true;
+        if (!dup && count < MAX_CODES) out[count++] = code;
+      }
+    } else {
+      i += 2;
+    }
+  }
+  return found;
+}
+
+bool parseCodes(const char *payload, const char *frameId, String *out, int &count, bool can = false) {
   String hex = replyHex(payload);
   count = 0;
   if (hex.substring(0, 2) == "7F") return false; // negative response: the ECU refused
+  if (can) return parseCodesCan(hex, frameId, out, count);
   bool frames = false;
   unsigned i = 0;
   while (i + 2 <= hex.length()) {
@@ -1766,9 +1809,12 @@ bool clearConfirmed(const char *payload) {
 bool readCodeList(const char *mode, const char *frameId, String *out, int &count) {
   esp_task_wdt_reset();
   if (elm.sendCommand_Blocking(mode) != ELM_SUCCESS) return false;
+  String reply = String(elm.payload);
+  if (!protoKnown) doProtoCheck();         // CAN and K-line code replies differ; the
+                                           // ECU just answered, so the adapter knows which
   String tmp[MAX_CODES];
   int n = 0;
-  if (!parseCodes(elm.payload, frameId, tmp, n)) return false;
+  if (!parseCodes(reply.c_str(), frameId, tmp, n, canProto)) return false;
   for (int i = 0; i < n; i++) out[i] = tmp[i];
   count = n;
   return true;
@@ -2000,8 +2046,8 @@ void checkThermostatDeadline() {
     thermo = (tripMaxCoolant >= THERMO_OK_C) ? TH_OK : TH_CHECK;
 }
 
-// Save odometer every 500 m and heat every 60 s while driving, and both whenever
-// the truck stops. Keying off mid-drive loses at most that much.
+// Save odometer every 500 m and heat every 60 s while driving. Keying off
+// mid-drive loses at most that much.
 bool stopSaved = false;            // this stop's save is done (cleared when moving again)
 
 // Saves at most once per stop (plus every 500 m and every minute of heat), so
@@ -2167,7 +2213,7 @@ void keypadTap(int x, int y) {
     if (x < kx || x >= kx + kw || y < ky || y >= ky + kh) continue;
 
     if (k < 10) {                                   // digit
-      if (kpEntry.length() < 6 && !(kpEntry.length() == 0 && k == 9)) {   // up to 999,999 km
+      if (kpEntry.length() < 6 && !(kpEntry.length() == 0 && k == 9)) {   // up to 999,999 km or miles
         kpEntry += KP_KEYS[k];
         drawKeypadEntry();
       }
@@ -2322,6 +2368,13 @@ bool isCan11(const char *dpn) {
   const char *p = dpn;
   if (*p == 'A' || *p == 'a') p++;
   return (p[0] == '6' || p[0] == '8') && p[1] == '\0';
+}
+
+// Any ISO 15765 CAN protocol (6-9: 11- or 29-bit, 500 or 250 kbaud)?
+bool isCanAny(const char *dpn) {
+  const char *p = dpn;
+  if (*p == 'A' || *p == 'a') p++;
+  return p[0] >= '6' && p[0] <= '9' && p[1] == '\0';
 }
 
 // Units. 1 mile = 1.609344 km exactly; F = C x 9/5 + 32.
@@ -2504,12 +2557,18 @@ bool onTruck(PidId id) {
 // Which protocol did the adapter find? Asked once per connection, after the ECU
 // first answers, so it's known (with the key off at connect, it isn't yet).
 // TRANS_TOYOTA_EXT trucks on 11-bit CAN use 21D9; anything else gets mode 01 PID B4.
+// Every profile asks once, because CAN trucks also format trouble codes differently.
 void doProtoCheck() {
   esp_task_wdt_reset();
   bool ok = elm.sendCommand_Blocking("ATDPN") == ELM_SUCCESS;
-  extTrans = ok && isCan11(elm.payload);
-  protoKnown = true;
-  Serial.printf("Protocol %s: trans temp via %s\n", ok ? elm.payload : "?", extTrans ? "21D9" : "01B4");
+  canProto = ok && isCanAny(elm.payload);
+  extTrans = TRANS_SOURCE == TRANS_TOYOTA_EXT && ok && isCan11(elm.payload);
+  const char *d = elm.payload;
+  if (*d == 'A' || *d == 'a') d++;
+  protoKnown = ok && isxdigit((unsigned char)d[0]) && d[0] != '0';   // "0"/"A0": not found yet, ask again later
+  if (!protoKnown) protoRetryAt = millis() + 10000;
+  Serial.printf("Protocol %s (%s): trans temp via %s\n", ok ? elm.payload : "?", canProto ? "CAN" : "not CAN",
+                TRANS_SOURCE == TRANS_NONE ? "none" : extTrans ? "21D9" : "01B4");
   if (!extTrans) { rd[P_TRANS2].unsupported = true; rd[P_TRANS2].valid = false; }
 }
 
@@ -3250,6 +3309,22 @@ void bootAnimation() {
                      ms ? frames * 1000.0f / ms : 0.0f);
 }
 
+#if HAVE_BOOT_VIDEO
+// Custom boot video (boot_video_data.h). Serial shows how long it took: about
+// 4.6 s means the board kept up with the video's frame rate.
+static uint32_t bootVideoMs() { return millis(); }
+static void bootVideoIdle() { esp_task_wdt_reset(); delay(1); }
+void bootVideo() {
+  gfx->fillScreen(0x0000);
+  uint32_t t0 = millis();
+  int frames = bootvid::play(BOOT_VIDEO, BOOT_VIDEO_BYTES, bootAnimPush, bootVideoMs, bootVideoIdle);
+  uint32_t ms = millis() - t0;
+  if (frames < 0) Serial.printf("Boot video skipped (%d)\n", frames);
+  else Serial.printf("Boot video: %d frames in %lu ms (%.1f fps)\n", frames, (unsigned long)ms,
+                     ms ? frames * 1000.0f / ms : 0.0f);
+}
+#endif
+
 // =====================================================================
 //  Setup / loop
 // =====================================================================
@@ -3312,7 +3387,11 @@ void setup() {
     splash("Restarted after a freeze", "Readings since then are fresh. Trip max was reset.");
     delay(3000);
   } else {
+#if HAVE_BOOT_VIDEO
+    bootVideo();                           // skipped after a freeze restart
+#else
     if (BOOT_ANIMATION) bootAnimation();   // skipped after a freeze restart
+#endif
     splash("Starting...", "");
   }
 }
@@ -3427,8 +3506,8 @@ void loop() {
     scanTried = true;
   }
 
-  // TRANS_TOYOTA_EXT: which protocol did the adapter find? (decides 21D9 or B4)
-  if (pending == PA_NONE && ecuSeen && TRANS_SOURCE == TRANS_TOYOTA_EXT && !protoKnown) pending = PA_PROTO;
+  // Which protocol did the adapter find? (code reply format; 21D9 or B4 on EXT trucks)
+  if (pending == PA_NONE && ecuSeen && !protoKnown && (int32_t)(millis() - protoRetryAt) >= 0) pending = PA_PROTO;
 
   // Background pending-code check (only once the ECU is answering)
   if (pending == PA_NONE && ecuSeen && (int32_t)(millis() - nextPendingCheckMs) >= 0) {
