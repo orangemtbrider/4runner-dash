@@ -8,18 +8,28 @@
 #   tools/stress/build.sh PROFILE [plain] [wired]
 #     PROFILE  a file name in FourRunnerDash/profiles without .h (e.g. gx470)
 #     plain    no sanitizers (faster; used for the heap-growth count)
+#     kwp      a 2003-04 truck (ISO/KWP, trans via B4) for TOYOTA_EXT profiles
 #     wired    the wired build (OBD_LINK_WIRED): the dash's K-line + CAN code in
 #              FourRunnerDash/src/wired against fake trucks on the wire
-# Output: tools/stress/build/stress_PROFILE[_wired][_plain]
+#   ORDER_CONFIG=FILE  build with a real order's local_config.h (units, speed
+#              correction, layout, invert...) instead of the plain profile; the
+#              PROFILE argument must be the profile that file includes. ORDER_UNIT=ID
+#              sets the unit ID it reports. Output gets "_order" in its name.
+# Output: tools/stress/build/stress_PROFILE[_kwp][_wired][_order][_plain]
 set -e
 HERE="${0:A:h}"
 ROOT="${HERE:h:h}"
 PROFILE="${1:?profile name}"
-MODE=asan; WIRED=0
+MODE=asan; WIRED=0; KWP=0
 for a in "${@:2}"; do
-  case "$a" in plain) MODE=plain ;; wired) WIRED=1 ;; *) echo "unknown option $a"; exit 1 ;; esac
+  case "$a" in plain) MODE=plain ;; wired) WIRED=1 ;; kwp) KWP=1 ;; *) echo "unknown option $a"; exit 1 ;; esac
 done
-SUFFIX=""; (( WIRED )) && SUFFIX="_wired"
+SUFFIX=""; (( KWP )) && SUFFIX="_kwp"; (( WIRED )) && SUFFIX="${SUFFIX}_wired"
+if [[ -n "$ORDER_CONFIG" ]]; then
+  [[ -f "$ORDER_CONFIG" ]] || { echo "no file $ORDER_CONFIG"; exit 1; }
+  grep -q "profiles/$PROFILE.h" "$ORDER_CONFIG" || { echo "$ORDER_CONFIG does not include profiles/$PROFILE.h"; exit 1; }
+  SUFFIX="${SUFFIX}_order"
+fi
 [[ "$MODE" == plain ]] && SUFFIX="${SUFFIX}_plain"
 SKETCH="$ROOT/FourRunnerDash"
 [[ -f "$SKETCH/profiles/$PROFILE.h" ]] || { echo "no profile $PROFILE"; exit 1; }
@@ -43,14 +53,20 @@ done
 B="$HERE/build/$PROFILE$SUFFIX"
 mkdir -p "$B/FourRunnerDash"
 rsync -a --delete --exclude '._*' --exclude 'local_config.h' --exclude 'CLAUDE.md' "$SKETCH/" "$B/FourRunnerDash/"
+if [[ -n "$ORDER_CONFIG" ]]; then
+  cp "$ORDER_CONFIG" "$B/FourRunnerDash/local_config.h"
+  printf '\n// added by tools/stress/build.sh\n#undef BOOT_ANIMATION\n#define BOOT_ANIMATION false\n#define UNIT_ID "%s"\n' "${ORDER_UNIT:-TEST00}" >> "$B/FourRunnerDash/local_config.h"
+else
 cat > "$B/FourRunnerDash/local_config.h" <<EOF
 // written by tools/stress/build.sh
 #define BOOT_ANIMATION false
 #include "profiles/$PROFILE.h"
 EOF
+fi
 # Wired: as the carrier board, with the battery divider on (pin 1 is the harness's fake ADC)
 (( WIRED )) && printf '#define OBD_LINK OBD_LINK_WIRED\n#define WIRED_VBAT_PIN 1\n' >> "$B/FourRunnerDash/local_config.h"
 HOSTDEF=(-DHAKARI_HOST)
+(( KWP )) && HOSTDEF+=(-DSTRESS_TRUCK_CAN=0)
 ~/.arduino-fourrunner/acli compile --fqbn esp32:esp32:esp32:PartitionScheme=no_fs --preprocess "$B/FourRunnerDash" \
   | grep -v '^#line' > "$B/sketch.cpp"
 cp "$HERE/stress.cpp" "$B/"

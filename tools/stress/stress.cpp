@@ -123,11 +123,15 @@ static std::string fmt(const char *f, ...) {
 // =====================================================================
 //  Fake truck
 // =====================================================================
-static const bool TRUCK_CAN = (TRANS_SOURCE == TRANS_TOYOTA_EXT);   // GX470 / 4th gen: 2005+ CAN
+#ifndef STRESS_TRUCK_CAN
+#define STRESS_TRUCK_CAN 1                                           // build.sh kwp: a 2003-04 truck
+#endif
+static const bool TRUCK_CAN = (TRANS_SOURCE == TRANS_TOYOTA_EXT) && STRESS_TRUCK_CAN;   // GX470 / 4th gen: 2005+ CAN
 struct Truck {
   bool keyOn = true, engineOn = true;
   bool hasB4 = (TRANS_SOURCE == TRANS_PID_B4) || (TRANS_SOURCE == TRANS_TOYOTA_EXT && !TRUCK_CAN);
   bool hasExt = TRUCK_CAN;
+  int extLayout = 0;                    // 21D9 pan bytes: 0 = 4-5 (default), 1 = one byte earlier, 2 = neither (unknown truck)
   bool hasMaf = true;
   bool bank2 = true;
   bool ecuDead = false;                 // engine runs but the ECU doesn't answer (a fault)
@@ -287,6 +291,7 @@ static std::string answer(const std::string &c, int &latencyMs) {
     int pid = strtol(c.substr(2, 2).c_str(), nullptr, 16);
     if (pid == 0xB4) {
       if (!truck.hasB4) return "NO DATA";
+      if (truck.extLayout == 2) return sp("41B4C8");      // a B4 that isn't trans temp: always 160 C
       return sp("41B4" + hex2(clampi(model(P_TRANS, d) + 40, 0, 255)));
     }
     int id = -1;
@@ -309,6 +314,9 @@ static std::string answer(const std::string &c, int &latencyMs) {
     auto raw = [&](float t) { return clampi((t + 40) * 1800 / 7, 1, 65535); };
     int p = raw(model(P_TRANS, d)), q = raw(model(P_TRANS2, d));
     std::vector<int> b = { 0x61, 0xD9, 0x10, 0x20, 0x30, 0x40, p >> 8, p & 255, q >> 8, q & 255, 0, 0, 0, 0, 0 };
+    if (truck.extLayout == 1) b = { 0x61, 0xD9, 0x10, 0x20, 0x30, p >> 8, p & 255, q >> 8, q & 255, 0, 0, 0, 0, 0, 0 };
+    // Unknown layout: both of the dash's guesses land far from any real temp (199 C and 184 C)
+    if (truck.extLayout == 2) b = { 0x61, 0xD9, 0x10, 0x20, 0x30, 0xE0, 0xF0, 0x00, 0xF0, 0x00, p >> 8, p & 255, 0, 0, 0 };
     std::string s = fmt("%03X", (int)b.size());
     size_t i = 0;
     for (int fr = 0; i < b.size(); fr++) {
@@ -1183,6 +1191,127 @@ static void scnParked() {
   recovers(30, "ECU answers again");
 }
 
+// Trans byte-layout self-check (trans_check.h): a cold start confirms the layout that
+// reads like the coolant, a truck that matches neither shows N/A, never a wrong number.
+static void coldStart() { keyOff(); runFor(30); keyOn(); runFor(120); }     // keyOn() = parked long enough to be cold
+static void warmUp() { runFor(1500); }
+static void expect(bool ok, const char *name, const std::string &detail) { if (ok) pass(name); else fail(name, detail); }
+static bool transClose() {
+  return rd[P_TRANS].valid && fabsf(rd[P_TRANS].value - model(P_TRANS, nowS() - truck.keyOnAt)) < 3;
+}
+// Bluetooth drops: every reconnect now rescans the truck's supported readings
+// (rescan-each-connect). A rescan must not forget the trans byte check or the
+// learned thermostat; only SCAN TRUCK tapped by the driver starts them over.
+static void reconnects(int n) {
+  for (int i = 0; i < n; i++) { ad.inRange = false; runFor(5); ad.inRange = true; recovers(200, "BT drop"); runFor(30); }
+}
+static void tapScanTruck() {
+  tapAt(nowS() + 0.1, PAGE_INFO * (SCREEN_W / PAGE_COUNT) + (SCREEN_W / PAGE_COUNT) / 2, 226);   // INFO tab
+  runFor(2);
+  tapAt(nowS() + 0.1, 280, SCREEN_H - NAV_H - 4 - 18);                                          // SCAN TRUCK
+  runFor(30);
+}
+
+static void scnTransCheck() {
+  if (TRANS_SOURCE != TRANS_TOYOTA_EXT) { pass("transcheck: not a TOYOTA_EXT profile (skipped)"); return; }
+  truck.ambient = 12;
+  bootDash();
+  keyOn();
+  recovers(120, "first connect");
+  expect(!strcmp(label(P_TRANS), "TRANS?") || extLay != EXT_UNCHECKED, "transcheck: unconfirmed layout is labelled TRANS?", label(P_TRANS));
+  runFor(120);
+  expect(extLay == EXT_L0, "transcheck: cold start confirms the default bytes", fmt("state %02X", extLay));
+  expect(!strcmp(label(P_TRANS), "TRANS") && transClose(), "transcheck: confirmed trans reads the truck's value", fmt("valid %d value %.1f", rd[P_TRANS].valid, rd[P_TRANS].value));
+
+  // Dash moved to a truck that uses the other layout (21D9 only: B4 has one layout)
+  if (TRUCK_CAN) {
+    warmUp(); truck.extLayout = 1; coldStart();
+    expect(extLay == EXT_L1, "transcheck: a cold start switches to the one-byte-earlier layout", fmt("state %02X", extLay));
+    expect(transClose(), "transcheck: switched layout reads the truck's value", fmt("valid %d value %.1f", rd[P_TRANS].valid, rd[P_TRANS].value));
+  }
+
+  // A truck neither layout fits: one miss = back to TRANS?, two = N/A + badge
+  warmUp(); truck.extLayout = 2; coldStart();
+  expect(extLay == EXT_UNCHECKED && extMisses == 1, "transcheck: one cold miss drops back to unconfirmed", fmt("state %02X misses %d", extLay, extMisses));
+  warmUp(); coldStart();
+  expect(extLay == EXT_FAILED, "transcheck: two cold misses fail the check", fmt("state %02X misses %d", extLay, extMisses));
+  expect(!rd[P_TRANS].valid && rd[P_TRANS].unsupported && !rd[P_TRANS2].valid, "transcheck: failed check shows N/A, never a number", fmt("valid %d unsupported %d", rd[P_TRANS].valid, rd[P_TRANS].unsupported));
+  bool badgeSeen = false;
+  runFor(30, [&]() { if (shownBadge.indexOf("TRANS CHECK") >= 0) badgeSeen = true; });
+  expect(badgeSeen, "transcheck: failed check shows the TRANS CHECK badge", ("badge '" + shownBadge + "'").c_str());
+  expect(alarmLevel(P_TRANS) == 0, "transcheck: failed check raises no trans alarm", fmt("level %d", alarmLevel(P_TRANS)));
+
+  // Fixed truck (or the right one): a later cold start recovers
+  warmUp(); truck.extLayout = 0; coldStart();
+  expect(extLay == EXT_L0 && transClose(), "transcheck: a matching cold start recovers from failed", fmt("state %02X valid %d", extLay, rd[P_TRANS].valid));
+
+  // Saved across a power cycle
+  bootDash(); recovers(120, "after reboot");
+  expect(extLay == EXT_L0, "transcheck: confirmed layout survives a reboot", fmt("state %02X", extLay));
+  reconnects(5);
+  expect(extLay == EXT_L0, "transcheck: confirmed layout survives reconnects (automatic rescans)", fmt("state %02X", extLay));
+  tapScanTruck();
+  expect(extLay == EXT_UNCHECKED, "transcheck: SCAN TRUCK starts the check over", fmt("state %02X", extLay));
+
+  // A warm restart never decides anything
+  resetExtLayout();
+  warmUp(); keyOff(); runFor(30); truck.keyOn = truck.engineOn = true; runFor(180);   // keyOnAt kept: engine still warm
+  expect(extLay == EXT_UNCHECKED && !strcmp(label(P_TRANS), "TRANS?") && rd[P_TRANS].valid,
+         "transcheck: warm start stays unconfirmed but still shows the value", fmt("state %02X valid %d", extLay, rd[P_TRANS].valid));
+}
+
+// Learned thermostat threshold (thermo_learn.h). A "trip" is a power-on, so trip values
+// start over as setup() would after a reset; saved values (the samples) persist.
+static void newTrip() {
+  thermo = TH_PENDING; driveMs = 0; tripMaxCoolant = NO_TEMP; prevCoolant = NO_TEMP; thSampled = false;
+  bootDash(); keyOn(); recovers(120, "trip start");
+}
+static void driveTrip(float coolant) { truck.force[P_COOLANT] = coolant; runFor(22 * 60); }
+static void scnThermoLearn() {
+  truck.ambient = 15;
+  if (THERMO_OK_MAX_C <= THERMO_OK_C) {          // profile without a range top: plain check, unchanged
+    for (int i = 0; i < 9; i++) { newTrip(); driveTrip(95); }
+    expect(thCount == 0 && thOkC == THERMO_OK_C, "thermolearn: off without THERMO_OK_MAX_C", fmt("count %d threshold %.1f", thCount, thOkC));
+    newTrip(); driveTrip(THERMO_OK_C + 2);
+    expect(thermo == TH_OK, "thermolearn: plain check passes at the manual's value", fmt("verdict %d", (int)thermo));
+    return;
+  }
+  // 8 normal trips at 92-94 C: threshold stays at the manual's value until the 8th
+  for (int i = 0; i < THERMO_LEARN_TRIPS; i++) {
+    newTrip(); driveTrip(92 + i % 3);
+    if (i < THERMO_LEARN_TRIPS - 1 && thOkC != THERMO_OK_C) fail("thermolearn: manual threshold until learned", fmt("trip %d threshold %.1f", i + 1, thOkC));
+  }
+  pass("thermolearn: manual threshold until learned");
+  float want = std::min((float)THERMO_OK_MAX_C, std::max((float)THERMO_OK_C, 93 - THERMO_LEARN_MARGIN));
+  expect(thCount == THERMO_LEARN_TRIPS && fabsf(thOkC - want) < 0.01f, "thermolearn: learned from 8 trips, capped at the range top", fmt("count %d threshold %.1f want %.1f", thCount, thOkC, want));
+  // A thermostat sticking open: reaches 82, which the plain 80 C check would pass
+  newTrip(); driveTrip(THERMO_OK_C + 2);
+  expect(thermo == TH_CHECK, "thermolearn: learned threshold catches a truck stuck below its normal level", fmt("verdict %d at %d C, threshold %.1f", (int)thermo, THERMO_OK_C + 2, thOkC));
+  newTrip(); driveTrip(want + 1);
+  expect(thermo == TH_OK, "thermolearn: normal warm trip still passes", fmt("verdict %d", (int)thermo));
+  // Frozen: more low trips don't drag the threshold down
+  for (int i = 0; i < 5; i++) { newTrip(); driveTrip(THERMO_OK_C + 1); }
+  expect(fabsf(thOkC - want) < 0.01f, "thermolearn: frozen once learned", fmt("threshold %.1f", thOkC));
+  // Too-cold trips are never samples
+  resetThermoLearn();
+  newTrip(); driveTrip(THERMO_OK_C - 5);
+  expect(thermo == TH_CHECK && thCount == 0, "thermolearn: a failing trip is not a sample", fmt("verdict %d count %d", (int)thermo, thCount));
+  // A cool-running truck never goes below the manual
+  for (int i = 0; i < THERMO_LEARN_TRIPS; i++) { newTrip(); driveTrip(THERMO_OK_C + 2); }
+  expect(thOkC == THERMO_OK_C, "thermolearn: never below the manual's value", fmt("threshold %.1f", thOkC));
+  // One towing outlier doesn't move it
+  resetThermoLearn();
+  for (int i = 0; i < THERMO_LEARN_TRIPS; i++) { newTrip(); driveTrip(i == 3 ? 118 : THERMO_OK_C + 6); }
+  expect(fabsf(thOkC - THERMO_OK_C) < 0.51f, "thermolearn: a towing outlier doesn't raise it", fmt("threshold %.1f", thOkC));
+  // Survives a power cycle
+  float before = thOkC; newTrip();
+  expect(thOkC == before && thCount == THERMO_LEARN_TRIPS, "thermolearn: learned threshold survives a reboot", fmt("threshold %.1f count %d", thOkC, thCount));
+  reconnects(5);
+  expect(thOkC == before && thCount == THERMO_LEARN_TRIPS, "thermolearn: learned threshold survives reconnects (automatic rescans)", fmt("threshold %.1f count %d", thOkC, thCount));
+  tapScanTruck();
+  expect(thCount == 0 && thOkC == THERMO_OK_C, "thermolearn: SCAN TRUCK starts the learning over", fmt("threshold %.1f count %d", thOkC, thCount));
+}
+
 static void savePPM(const char *path) {
   FILE *f = fopen(path, "wb"); if (!f) return;
   fprintf(f, "P6\n320 240\n255\n");
@@ -1293,7 +1422,7 @@ int main(int argc, char **argv) {
 #ifdef STRESS_ASAN
   __sanitizer_set_death_callback(onDeath);
 #endif
-  if (argc < 2) { fprintf(stderr, "usage: %s drive|fuzz|churn|touch|rollover|values|nvs|render|parked|elmcrash|trip|movetruck [options]\n", argv[0]); return 2; }
+  if (argc < 2) { fprintf(stderr, "usage: %s drive|fuzz|churn|touch|rollover|values|nvs|render|parked|elmcrash|trip|movetruck|transcheck|thermolearn [options]\n", argv[0]); return 2; }
   std::string scn = argv[1];
   long n = -1; const char *out = ".";
   for (int i = 2; i < argc; i++) {
@@ -1318,6 +1447,8 @@ int main(int argc, char **argv) {
   else if (scn == "movetruck") scnMoveTruck();
   else if (scn == "elmcrash") scnElmCrash();
   else if (scn == "trip") scnTrip(out);
+  else if (scn == "transcheck") scnTransCheck();
+  else if (scn == "thermolearn") scnThermoLearn();
   else { fprintf(stderr, "unknown scenario\n"); return 2; }
   if (scn == "drive") {
     nvsReport(drivingS / 3600);

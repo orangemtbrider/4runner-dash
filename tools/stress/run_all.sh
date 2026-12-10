@@ -28,6 +28,8 @@ for p in $PROFILES; do
   run $p values values &
   run $p parked parked &
   run $p movetruck movetruck &
+  run $p transcheck transcheck &
+  run $p thermolearn thermolearn &
   wait
   for c in 0 1 2 3 4 5 6 7; do run $p nvs$c nvs --case $c & done
   mkdir -p "$R/render"; run $p render render "$R/render" &
@@ -36,6 +38,15 @@ for p in $PROFILES; do
   wait
 done
 [[ -z "$QUICK" ]] && run 4runner_3rdgen_auto drive52 drive --days 52    # crosses the 49.7-day millis() wrap
+# 2003-04 trucks (ISO/KWP, trans via mode 01 PID B4) on the TOYOTA_EXT profiles:
+# the trans self-check and the connection faults, against a K-line truck
+for p in $PROFILES; do
+  grep -q 'TRANS_SOURCE *TRANS_TOYOTA_EXT' "$HERE/../../FourRunnerDash/profiles/$p.h" || continue
+  "$HERE/build.sh" $p kwp $WIRED > "$R/build_${p}_kwp.log" 2>&1 || { echo "build failed: $p kwp"; exit 1; }
+  run ${p}_kwp transcheck transcheck &
+  run ${p}_kwp churn churn --cycles $CYC &
+  wait
+done
 # Summary
 KNOWN=()
 bad=0

@@ -118,16 +118,27 @@
 //  - Torque converter temp: same formula on bytes G,H. One source only (an '09 V8
 //    owner), and one 4th-gen owner could only get the pan temp.
 //  - Not settled: one ScanGauge variant (RXF 046105D90000, RXD 4008) reads, by our
-//    reading of ScanGauge's bit numbering, a single byte one place earlier. If the dash's pan temp is off by a lot from
-//    Techstream, try TOYOTA_EXT_PAN_BYTE 3 / TOYOTA_EXT_TC_BYTE 5 in local_config.h.
+//    reading of ScanGauge's bit numbering, a single byte one place earlier. The dash
+//    checks this itself (trans_check.h): it decodes both layouts and, on the first
+//    cold start, keeps the one that reads like the coolant. Until then the tile says
+//    TRANS?; if neither matches, N/A and a TRANS CHECK badge instead of a wrong number.
+//    TOYOTA_EXT_AUTO_CHECK 0 turns this off and always uses the bytes below.
 //  - 2003-04 trucks are ISO/KWP, not CAN; the dash then asks mode 01 PID B4 instead,
-//    reported working on 2003-04 GX470s (same ih8mud thread).
+//    reported working on 2003-04 GX470s (same ih8mud thread). The same cold-start check
+//    confirms or rejects the B4 reading there (one candidate instead of two).
 #ifndef TOYOTA_EXT_PAN_BYTE
 #define TOYOTA_EXT_PAN_BYTE 4      // E: data bytes counted from 0 after "61D9"
 #endif
 #ifndef TOYOTA_EXT_TC_BYTE
 #define TOYOTA_EXT_TC_BYTE  6      // G
 #endif
+#ifndef TOYOTA_EXT_AUTO_CHECK
+#define TOYOTA_EXT_AUTO_CHECK 1    // cold-start check of the byte layout (see above)
+#endif
+#if TOYOTA_EXT_AUTO_CHECK && (TOYOTA_EXT_PAN_BYTE < 1 || TOYOTA_EXT_TC_BYTE < 1)
+#error "TOYOTA_EXT_AUTO_CHECK also tries one byte earlier: the configured bytes must be 1 or more"
+#endif
+#include "trans_check.h"
 
 // Bluetooth name of the OBD adapter. Alex's VP11 (Android version) shows up as
 // "OBDII" (seen by the dash's own scan, 2026-12-06). If the exact name doesn't
@@ -275,6 +286,13 @@ uint8_t OBD_MAC[6] = OBD_MAC_BYTES;
 #ifndef THERMO_DRIVE_MIN
 #define THERMO_DRIVE_MIN   15
 #endif
+// Learned threshold (thermo_learn.h): a profile that sets THERMO_OK_MAX_C to the top of
+// the manual's opening range lets the dash raise the threshold, up to that, to suit
+// this truck's normal warm level. Not set = the plain THERMO_OK_C check.
+#ifndef THERMO_OK_MAX_C
+#define THERMO_OK_MAX_C    THERMO_OK_C
+#endif
+#include "thermo_learn.h"
 
 // Trans fluid heat: minutes at or above TRANS_HOT_C since the last fluid change.
 // TRANS_HEAT_LIMIT_MIN is a starting point, NOT a Toyota figure: set your own.
@@ -652,6 +670,11 @@ float    prevCoolant = NO_TEMP, tripMaxCoolant = NO_TEMP;
 uint32_t driveMs = 0;           // this trip's time above 20 km/h
 enum ThermoVerdict { TH_PENDING, TH_OK, TH_CHECK };
 ThermoVerdict thermo = TH_PENDING;
+// Learned thermostat threshold (thermo_learn.h). Samples are saved; frozen once full.
+uint8_t  thSamples[THERMO_LEARN_TRIPS];
+uint8_t  thCount   = 0;
+bool     thSampled = false;     // this trip's sample has been taken (or skipped)
+float    thOkC     = THERMO_OK_C;
 
 // Fuel trim watch (this trip only). Index 0 = bank 1, 1 = bank 2.
 int      ftOut[2]  = { 0, 0 };          // consecutive readings out of range
@@ -696,6 +719,23 @@ bool    canProto   = false;        // adapter is on CAN (ISO 15765): code replie
 uint8_t extStep    = 0;            // 0 idle, 1 header set, 2 request sent, 3 header restored
 int     extGot     = 0;            // result of the 21D9 reply, held until the header is back
 float   extPan = 0, extTc = 0;
+// Byte-layout self-check (trans_check.h). extLay is saved; one verdict per cold start.
+uint8_t extLay      = EXT_UNCHECKED;
+uint8_t extMisses   = 0;           // cold starts in a row where neither layout matched (saved)
+bool    extColdDone = false;       // this cold start has been judged (re-armed once warm)
+int     extG[2] = { 0, 0 };        // each layout's decode of the last reply (decodeToyotaExt result)
+float   extP[2] = { 0, 0 }, extT[2] = { 0, 0 };
+uint8_t extVotes[4] = { 0, 0, 0, 0 };   // cold replies this cold start: L0, L1, neither, both
+const uint8_t EXT_VOTES_NEEDED = 3;      // cold replies judged before a verdict
+
+// The cold-start check runs on every TRANS_TOYOTA_EXT truck once its protocol is known:
+// 2005+ CAN (21D9, two byte layouts) and 2003-04 KWP/ISO (mode 01 PID B4, one layout,
+// so there it simply checks that B4 reads like a real trans temp).
+bool extCheckActive() {
+  return TOYOTA_EXT_AUTO_CHECK && TRANS_SOURCE == TRANS_TOYOTA_EXT && protoKnown;
+}
+// Trans temp shown with a "?" because it hasn't been checked on this truck yet
+bool extUnconfirmed() { return extCheckActive() && extLay == EXT_UNCHECKED; }
 
 // Fuel economy (this trip = since power-on, like the trip max temps)
 double   tripFuelL = 0;            // litres used while MAF and speed were both being read
@@ -717,6 +757,7 @@ uint32_t engineRunSince = 0;
 // Supported-PID scan (saved)
 uint32_t pidMask[3] = { 0, 0, 0 };   // PIDs 01-20, 21-40, 41-60; MSB = lowest PID
 bool     scanned = false;
+bool     scanByUser = false;         // the next scan was asked for with SCAN TRUCK
 bool     scanTried = false;          // scanned since this connection (the saved mask
                                     // is used until then, so a unit moved from another
                                     // truck or the bench simulator can't keep hiding
@@ -1004,6 +1045,10 @@ bool isEcon(PidId id) { return id == P_ECON || id == P_TRIPECON; }
 // Labels that depend on the units
 const char *label(PidId id) {
   if (id == P_ECON) return unitMi ? "MPG" : "L/100 KM";
+  if (extUnconfirmed()) {                          // byte layout not checked yet: say so
+    if (id == P_TRANS)  return "TRANS?";
+    if (id == P_TRANS2) return "T/C?";
+  }
   return LABELS[id];
 }
 
@@ -1593,7 +1638,10 @@ void pickNextPid() {
     // Unsupported PIDs get retried every 30 s in case the ECU just wasn't ready
     if (!onTruck(id)) continue;   // the scan (or the profile) says this truck doesn't report it
     if (id == P_TRANS && TRANS_SOURCE == TRANS_TOYOTA_EXT && !protoKnown) continue;   // not yet: see PA_PROTO
-    if (rd[id].unsupported && millis() - rd[id].lastTryMs < 30000) continue;
+    // (A trans the byte check failed is N/A but still asked at the normal rate, so the
+    // next cold start gets its votes inside the cold window and can recover it.)
+    bool extFailedTrans = (id == P_TRANS && extCheckActive() && extLay == EXT_FAILED);
+    if (rd[id].unsupported && !extFailedTrans && millis() - rd[id].lastTryMs < 30000) continue;
     curPid = id;
     return;
   }
@@ -1655,9 +1703,17 @@ bool extTransStep(int8_t st) {
     if (st == ELM_SUCCESS) { elm.sendCommand("21D9"); extStep = 2; return true; }
     extGot = 0;
   } else if (extStep == 2) {                         // reply in: decode, then restore
-    extGot = (st == ELM_SUCCESS) ? decodeToyotaExt(elm.payload, TOYOTA_EXT_PAN_BYTE, TOYOTA_EXT_TC_BYTE, extPan, extTc)
-           : (st == ELM_NO_DATA) ? -1 : 0;
-    if (st == ELM_SUCCESS) Serial.printf("21D9 reply: %s -> %d\n", elm.payload, extGot);   // for checking the bytes on a new truck
+    // Both byte layouts are decoded; the self-check (trans_check.h) picks which one shows
+    extG[0] = extG[1] = (st == ELM_NO_DATA) ? -1 : 0;
+    if (st == ELM_SUCCESS) {
+      extG[0] = decodeToyotaExt(elm.payload, TOYOTA_EXT_PAN_BYTE, TOYOTA_EXT_TC_BYTE, extP[0], extT[0]);
+#if TOYOTA_EXT_AUTO_CHECK
+      extG[1] = decodeToyotaExt(elm.payload, TOYOTA_EXT_PAN_BYTE - 1, TOYOTA_EXT_TC_BYTE - 1, extP[1], extT[1]);
+#endif
+    }
+    int a = (extLay == EXT_L1) ? 1 : 0;
+    extGot = extG[a]; extPan = extP[a]; extTc = extT[a];
+    if (st == ELM_SUCCESS) Serial.printf("21D9 reply: %s -> %d (layout %d)\n", elm.payload, extGot, a);   // for checking the bytes on a new truck
   } else {                                           // header restored: done
     if (st != ELM_SUCCESS) Serial.println("ATSH7DF got no OK");
     extStep = 0;
@@ -1666,6 +1722,64 @@ bool extTransStep(int8_t st) {
   elm.sendCommand("ATSH7DF");
   extStep = 3;
   return true;
+}
+
+void saveExtLayout() {
+  prefs.putUChar("extLay", extLay);
+  prefs.putUChar("extMiss", extMisses);
+}
+
+// Byte-layout self-check (trans_check.h), on each 21D9 reply. Only replies on a cold
+// soak count; after EXT_VOTES_NEEDED of them, the layout that matched the coolant at
+// least twice is kept. Fewer agreeing votes = no conclusion. One verdict per cold
+// start: it re-arms once the engine has warmed up (a dash on constant power may not
+// be switched off between drives).
+void extColdCheck() {
+  if (!rd[P_COOLANT].valid) return;
+  if (rd[P_COOLANT].value > EXT_COLD_MAX_C + 10) {
+    extColdDone = false;
+    memset(extVotes, 0, sizeof(extVotes));
+    return;
+  }
+  if (extColdDone || (extG[0] <= 0 && extG[1] <= 0) || !rd[P_IAT].valid) return;
+  uint32_t runMs = engineRunSince ? millis() - engineRunSince : 0;
+  if (!extIsColdSoak(rd[P_COOLANT].value, rd[P_IAT].value, runMs)) return;
+
+  int v = extColdVerdict(rd[P_COOLANT].value, extG[0] > 0, extP[0], extG[1] > 0, extP[1]);
+  extVotes[v == EXT_L0 ? 0 : v == EXT_L1 ? 1 : v == EXT_V_NONE ? 2 : 3]++;
+  int total = extVotes[0] + extVotes[1] + extVotes[2] + extVotes[3];
+  if (total < EXT_VOTES_NEEDED) return;
+  extColdDone = true;
+
+  int verdict = EXT_V_BOTH;                        // no conclusion unless two votes agree
+  if (extVotes[0] >= 2) verdict = EXT_L0;
+  else if (extVotes[1] >= 2) verdict = EXT_L1;
+  else if (extVotes[2] >= 2) verdict = EXT_V_NONE;
+  uint8_t was = extLay, wasMisses = extMisses;
+  extLay = extNextState(extLay, extMisses, verdict);
+  Serial.printf("Trans byte check (coolant %.0f C, intake %.0f C): votes L0 %d, L1 %d, none %d, both %d -> state %02X\n",
+                rd[P_COOLANT].value, rd[P_IAT].value, extVotes[0], extVotes[1], extVotes[2], extVotes[3], extLay);
+  if (extLay != was || extMisses != wasMisses) saveExtLayout();
+  if (extLay != was) {
+    int a = (extLay == EXT_L1) ? 1 : 0;            // this reply, in the layout now in use
+    extGot = extG[a]; extPan = extP[a]; extTc = extT[a];
+    rd[P_TRANS].unsupported = rd[P_TRANS2].unsupported = false;
+    rd[P_TRANS].valid = rd[P_TRANS2].valid = false;    // nothing shown from the old layout
+    rd[P_TRANS].shownText = rd[P_TRANS2].shownText = "";
+    tripMaxTrans = NO_TEMP;                        // trip max and trend may hold old-layout values
+    breakPairs(P_TRANS);
+    trCount = 0; trendDir = 0; minsToHot = -1;
+    if (page == PAGE_MAIN || page == PAGE_FUEL) drawPage(true);   // labels: TRANS? -> TRANS
+  }
+}
+
+// Start the byte-layout check over (SCAN TRUCK on a dash that was already scanned:
+// it may be on another truck now)
+void resetExtLayout() {
+  if (!TOYOTA_EXT_AUTO_CHECK) return;
+  extLay = EXT_UNCHECKED; extMisses = 0; extColdDone = false;
+  memset(extVotes, 0, sizeof(extVotes));
+  saveExtLayout();
 }
 
 void pollStep() {
@@ -1692,7 +1806,22 @@ void pollStep() {
 
   float v = 0;
   int got;
-  if (curPid == P_TRANS && extTrans) {
+  bool b4Check = (curPid == P_TRANS && extCheckActive() && !extTrans);   // 2003-04: B4, checked
+  if (curPid == P_TRANS && extCheckActive()) {
+    if (b4Check) {                                   // one candidate: the B4 reading itself
+      extG[0] = (st == ELM_SUCCESS) ? decodeReply(SPEC[P_TRANS].fmt, SPEC[P_TRANS].hdr, SPEC[P_TRANS].nBytes, elm.payload, extP[0])
+              : (st == ELM_NO_DATA) ? -1 : 0;
+      extG[1] = 0;
+    }
+    extColdCheck();
+  }
+  if (curPid == P_TRANS && extCheckActive() && extLay == EXT_FAILED) {
+    // The trans reading didn't read like the coolant on two cold starts: no number at
+    // all rather than a wrong one. Still asked, so a later cold start can recover it.
+    got = -2;
+    rd[P_TRANS].unsupported = rd[P_TRANS2].unsupported = true;
+    rd[P_TRANS].valid = rd[P_TRANS2].valid = false;
+  } else if (curPid == P_TRANS && extTrans) {
     got = extGot > 0 ? 1 : extGot;
     v = extPan;
     // The converter temp comes in the same reply. Display only: no published
@@ -1703,6 +1832,9 @@ void pollStep() {
     } else if (extGot == 1) {
       rd[P_TRANS2].unsupported = true;               // reply too short to hold it
     }
+  } else if (b4Check) {
+    got = extG[0];
+    v = extP[0];
   } else {
     got = (st == ELM_SUCCESS) ? decodeReply(SPEC[curPid].fmt, SPEC[curPid].hdr, SPEC[curPid].nBytes, elm.payload, v)
         : (st == ELM_NO_DATA) ? -1 : 0;
@@ -1732,6 +1864,7 @@ void pollStep() {
     if (got == -1 && fromEcu && ecuTalking && ++r.noData >= NO_DATA_LIMIT) {
       r.unsupported = true;
       r.valid = false;
+      if (curPid == P_RPM) engineRunSince = 0;     // no RPM = engine not known to be running
     }
   }
 
@@ -1957,6 +2090,7 @@ void drawMaintBadge() {
   if (ftFlag[0] || ftFlag[1])               { items[n] = "FUEL TRIM";   cols[n++] = C_WARN; }
   if (pendCount > 0)                        { items[n] = "PENDING CODE"; cols[n++] = C_WARN; }
   if (keyOnV != NO_TEMP && keyOnV < BATT_WEAK_V) { items[n] = "BATTERY WEAK"; cols[n++] = C_WARN; }
+  if (extCheckActive() && extLay == EXT_FAILED) { items[n] = "TRANS CHECK"; cols[n++] = C_WARN; }   // n stays <= 8: OIL is one item
   if (rd[P_TRANS].valid && minsToHot >= 0 && minsToHot <= 5) {
     items[n] = "TRANS " + String((int)roundf(cToDisplay(hotTarget))) + " ~" + String((int)ceilf(minsToHot)) + "MIN";
     cols[n++] = C_WARN;
@@ -1988,6 +2122,20 @@ void loadMaint() {
   if (prefs.getBytesLength("pidMask") == sizeof(pidMask)) {
     prefs.getBytes("pidMask", pidMask, sizeof(pidMask));
     scanned = true;
+  }
+  size_t thLen = prefs.getBytesLength("thS");
+  if (THERMO_OK_MAX_C > THERMO_OK_C && thLen > 0 && thLen <= THERMO_LEARN_TRIPS) {
+    thCount = (uint8_t)prefs.getBytes("thS", thSamples, thLen);
+    uint8_t good = 0;                              // drop anything a sane trip couldn't give
+    for (uint8_t i = 0; i < thCount; i++) if (thermoGoodSample(thSamples[i], THERMO_OK_C)) thSamples[good++] = thSamples[i];
+    thCount = good;
+    thOkC = thermoThreshold(thSamples, thCount, THERMO_LEARN_TRIPS, THERMO_OK_C, THERMO_OK_MAX_C, THERMO_LEARN_MARGIN);
+  }
+  if (TOYOTA_EXT_AUTO_CHECK && TRANS_SOURCE == TRANS_TOYOTA_EXT) {
+    extLay = extSanitize(prefs.getUChar("extLay", EXT_UNCHECKED));
+    extMisses = prefs.getUChar("extMiss", 0);
+  } else {
+    extLay = EXT_L0;                               // check off: always the configured bytes
   }
   loadTripSum();
 }
@@ -2067,7 +2215,7 @@ void updateCoolantTrip(float v) {
     if (c > tripCur.maxCoolant) { tripCur.maxCoolant = c; tripDirty = true; }
   }
   prevCoolant = v;
-  if (thermo == TH_PENDING && tripMaxCoolant >= THERMO_OK_C) thermo = TH_OK;
+  if (thermo == TH_PENDING && tripMaxCoolant >= thOkC) thermo = TH_OK;
 }
 
 // Fuel trim watch: positive = ECU adding fuel (running lean), negative = taking it
@@ -2086,7 +2234,29 @@ void checkFuelTrim(int bank, float v) {
 // No coolant reading at all this trip means no verdict, not a false CHECK.
 void checkThermostatDeadline() {
   if (thermo == TH_PENDING && driveMs >= THERMO_DRIVE_MIN * 60000UL && tripMaxCoolant != NO_TEMP)
-    thermo = (tripMaxCoolant >= THERMO_OK_C) ? TH_OK : TH_CHECK;
+    thermo = (tripMaxCoolant >= thOkC) ? TH_OK : TH_CHECK;
+  thermoLearnTrip();
+}
+
+// One learning sample per trip, taken at the same point the verdict is fixed: the max
+// coolant after THERMO_DRIVE_MIN of driving, if it passed the manual's threshold.
+// Once THERMO_LEARN_TRIPS are in, the learned threshold is fixed (until SCAN TRUCK).
+void thermoLearnTrip() {
+  if (THERMO_OK_MAX_C <= THERMO_OK_C || thSampled || thCount >= THERMO_LEARN_TRIPS) return;
+  if (driveMs < THERMO_DRIVE_MIN * 60000UL || tripMaxCoolant == NO_TEMP) return;
+  thSampled = true;
+  if (!thermoGoodSample(tripMaxCoolant, THERMO_OK_C)) return;
+  thSamples[thCount++] = (uint8_t)lroundf(tripMaxCoolant);
+  prefs.putBytes("thS", thSamples, thCount);
+  thOkC = thermoThreshold(thSamples, thCount, THERMO_LEARN_TRIPS, THERMO_OK_C, THERMO_OK_MAX_C, THERMO_LEARN_MARGIN);
+  Serial.printf("Thermostat sample %d/%d: %d C -> threshold %.0f C\n", thCount, THERMO_LEARN_TRIPS, thSamples[thCount - 1], thOkC);
+}
+
+// Forget the learned threshold (SCAN TRUCK on an already-scanned dash: maybe another truck)
+void resetThermoLearn() {
+  thCount = 0;
+  thOkC = THERMO_OK_C;
+  prefs.remove("thS");
 }
 
 // Save odometer every 500 m and heat every 60 s while driving. Keying off
@@ -2872,6 +3042,13 @@ void doScan() {
     ok = true;
   }
   if (ok) {
+    // SCAN TRUCK tapped on an already-scanned dash: maybe another truck, so the trans
+    // byte check and the learned thermostat start over. Not on the automatic scan that
+    // now runs every connection (that would forget them at every key-on).
+    if (scanned && scanByUser) {
+      if (TRANS_SOURCE == TRANS_TOYOTA_EXT) resetExtLayout();
+      resetThermoLearn();
+    }
     bool changed = !scanned || memcmp(pidMask, m, sizeof(m)) != 0;
     memcpy(pidMask, m, sizeof(m));
     scanned = true;
@@ -2880,6 +3057,7 @@ void doScan() {
   } else {
     infoMsg = "Scan failed. Key ON? Try again.";
   }
+  scanByUser = false;
   if (page == PAGE_INFO) drawInfoPage(true);
   else if (page == PAGE_MAIN || page == PAGE_FUEL) drawPage(true);
 }
@@ -2978,6 +3156,7 @@ void infoTap(int x, int y) {
     shownBadge = "-";
   } else {
     pending = PA_SCAN;
+    scanByUser = true;
     infoMsg = "Scan starting...";
   }
   drawInfoPage(true);
