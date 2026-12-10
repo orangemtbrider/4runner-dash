@@ -27,6 +27,7 @@ for p in $PROFILES; do
   for c in 0 1 2 3 4 5 6 7; do run $p nvs$c nvs --case $c & done
   mkdir -p "$R/render"; run $p render render "$R/render" &
   run $p elmcrash elmcrash &
+  run $p trip trip &
   wait
 done
 [[ -z "$QUICK" ]] && run 4runner_3rdgen_auto drive52 drive --days 52    # crosses the 49.7-day millis() wrap

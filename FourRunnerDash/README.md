@@ -10,6 +10,7 @@ ESP32 "Cheap Yellow Display" (DIYmalls ESP32-2432S028R) + Veepeak VP11 for older
 | FUEL  | If the truck reports airflow (MAF): two big cards with fuel economy now and this trip's average (L/100 km or mpg); strip below: long- and short-term fuel trims, both banks. Without MAF: long-term trims bank 1 and 2 in the big cards (bar grows left/right from the centre mark, full at 25 %), strip: short-term trims B1/B2, throttle %, engine load % |
 | CODES | Read stored and pending check-engine codes plus the freeze frame, clear codes (two-tap confirm) |
 | MAINT | Oil change reminder, trans fluid heat minutes, thermostat check, fuel trim watch |
+| TRIP  | This trip next to the last one: drive time, distance, hottest engine and trans temps, warnings that went off, check-engine codes |
 | INFO  | Battery check, screen brightness mode, speed correction, which readings your truck supports |
 
 Numbers and labels use a smooth (anti-aliased) font, Barlow Condensed SemiBold (open font licence, built into the firmware as `font_smooth.h`). The bottom tabs take taps from a little above their words as well, so they're easy to hit while driving; page buttons (READ/CLEAR, the MAINT and INFO buttons) also take taps 10 px above their top edge.
@@ -171,9 +172,24 @@ MAF is read every 2 seconds on the other pages too, so the trip average keeps co
 
 A **pending code** is a fault the engine computer has seen once but hasn't confirmed yet, so the check-engine light isn't on. If it happens again, it usually becomes a stored code and the light comes on.
 
-- The dash checks for pending codes 20 seconds after connecting, then every 10 minutes. If it finds any, the header shows **PENDING CODE**.
+- The dash checks for pending and stored codes 20 seconds after connecting, then every 10 minutes. If it finds a pending code, the header shows **PENDING CODE**. What it finds also goes on the TRIP page.
 - **CODES > READ** shows **STORED** codes (amber) and **PENDING** codes (blue) separately.
 - **CLEAR** wipes both.
+
+## Trip summary (TRIP page)
+
+A quick look at how the last drive went, for whoever checks the truck later (an owner keeping an eye on a new driver, or after lending it out). It's on the screen for anyone to see, not hidden.
+
+| Row | THIS TRIP / LAST TRIP |
+|---|---|
+| DRIVE TIME, DISTANCE | Time above 20 km/h, and distance (idling doesn't count toward the time) |
+| ENGINE MAX, TRANS MAX | Hottest coolant and trans temps, with the same two-readings-in-a-row guard as the trip max |
+| WARNINGS | How many warnings went off: **none** (green), a count in amber, or red if anything reached its critical limit. The line underneath names them: TRANS HOT, ENGINE HOT, CRIT when it reached the red limit, LOW VOLTS, FUEL TRIM |
+| CODES | Stored and pending codes from the background check (each code once), e.g. **P0420+1**. **--** until the first check has run |
+
+- A trip ends when the key goes off after driving (the dash notices within a couple of minutes, even if it stays powered), or when the dash loses power. Either way it becomes **LAST TRIP**.
+- The trip is saved to the board's flash at stops (at most every 2 minutes, so stop-and-go traffic doesn't wear the flash) and the moment a new kind of warning starts, so a sudden power cut loses at most the last couple of minutes of driving.
+- Sitting with the key on but not driving doesn't make a trip: it needs a minute of driving, 500 m, a warning or a code.
 
 ## Freeze frame
 
@@ -218,7 +234,7 @@ Colours, card and button corners, the header line, the header name and the title
 
 Notes:
 - The preview runs the dash's own drawing code on the Mac, so layout and text match the board exactly. The real panel's colours shift a bit with viewing angle, so judge final colours on the dash.
-- MAIN, FUEL, the header and the tabs use the smooth font; CODES, MAINT, INFO and the connection screens still use the board's built-in blocky font. To change the smooth font or its sizes, run `tools/make_font.py` (it rebuilds `font_smooth.h`), then re-flash.
+- MAIN, FUEL, the header and the tabs use the smooth font; CODES, MAINT, TRIP, INFO and the connection screens still use the board's built-in blocky font. To change the smooth font or its sizes, run `tools/make_font.py` (it rebuilds `font_smooth.h`), then re-flash.
 - The customizer only works on your Mac (it refuses anything that isn't this Mac's browser), and it never touches the truck or the board.
 
 ## Connecting to the adapter

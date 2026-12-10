@@ -34,6 +34,7 @@ tools/stress/build/stress_gx470 fuzz --loops 2000000 --seed 3
 | `values` | Alarm hysteresis near a limit, the trend estimate on flat/noisy/falling temps, fuel economy edge cases, extreme raw values, sensor dropout, stop-and-go flash writes. Regression tests for M2 (chirp cooldown) and L1 (one save per stop) |
 | `nvs --case 0..7` | Start-up with missing, wrong-type or nonsense saved values |
 | `parked` | Key off for 4 hours with the dash still powered. Regression test for M1: slow probing, grey `KEY OFF?`, dim screen, LED off, quick recovery on key-on or a tap, and a silent ECU with the engine running stays red |
+| `trip` | The TRIP page's summary: an engine and trans warning are counted, the hottest temps and the background code check fill in, the trip is saved at stops and warnings (not every second), it becomes the last trip after a power loss and after key-off with the dash still on, and a bad saved record is ignored. `trip OUTDIR` also saves PPMs of the page |
 | `render OUTDIR` | Extreme values on every page, saved as PPM pictures |
 | `elmcrash` | Regression test for finding E1: malformed and 256-character multi-line replies must not crash ELMduino |
 

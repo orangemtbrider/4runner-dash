@@ -605,7 +605,7 @@ static void scnFuzz(long nloops) {
   int pg = 0;
   while (loops - start < nloops) {
     step();
-    if (loops % 20000 == 0) { pg = (pg + 1) % PAGE_COUNT; tapAt(nowS(), pg * 64 + 32, 226); }   // visit every page
+    if (loops % 20000 == 0) { pg = (pg + 1) % PAGE_COUNT; tapAt(nowS(), pg * (SCREEN_W / PAGE_COUNT) + (SCREEN_W / PAGE_COUNT) / 2, 226); }   // visit every page
     if (loops % 50000 == 0 && page == PAGE_CODES) { tapAt(nowS() + 0.5, 80, 188); }               // READ (03/07/02 parsing)
   }
   ad.mode = AD_NORMAL;
@@ -642,7 +642,7 @@ static void scnTouch(double minutes) {
       double t = nowS() + urand(0.01f, 1.5f);
       int r = irand(0, 9);
       if (r < 6) tapAt(t, irand(-5, 330), irand(-5, 250), urand(0.02f, 0.4f));   // anywhere, incl. off-panel
-      else if (r < 8) tapAt(t, irand(0, 4) * 64 + 32, 226);                         // a tab
+      else if (r < 8) tapAt(t, irand(0, PAGE_COUNT - 1) * (SCREEN_W / PAGE_COUNT) + (SCREEN_W / PAGE_COUNT) / 2, 226);                         // a tab
       else tapAt(t, irand(0, 319), irand(150, 239), urand(0.02f, 6));              // long holds on buttons
     }
     step();
@@ -783,7 +783,7 @@ static void scnNvs(int c) {
   bootDash();
   keyOn();
   recovers(150, fmt("nvs case %d", c).c_str());
-  for (int pg = 0; pg < PAGE_COUNT; pg++) { tapAt(nowS() + 0.1, pg * 64 + 32, 226); runFor(3); }
+  for (int pg = 0; pg < PAGE_COUNT; pg++) { tapAt(nowS() + 0.1, pg * (SCREEN_W / PAGE_COUNT) + (SCREEN_W / PAGE_COUNT) / 2, 226); runFor(3); }
   runFor(120);
   info(fmt("nvs case %d: odoM=%.0f oilAtM=%u heatSec=%u dim=%d led=%d scanned=%d", c, odoM, oilAtM, heatSec, (int)dimMode, (int)ledMode, scanned));
   pass(fmt("nvs: case %d starts, connects and shows every page", c));
@@ -872,6 +872,59 @@ static void savePPM(const char *path) {
   fclose(f);
 }
 
+// Trip summary (TRIP page): warnings, hottest temps and codes for this trip, and the
+// last trip kept through a power loss and through key-off with the dash still powered.
+static void tripExpect(bool ok, const char *name, const std::string &detail) { if (ok) pass(name); else fail(name, detail); }
+static void tripPowerOn() { driveMs = 0; bootDash(); keyOn(); recovers(120, "trip start"); }   // power cycle (flash kept)
+static long nvsWritesOf(const char *k) { auto it = nvs.writes.find(k); return it == nvs.writes.end() ? 0 : it->second; }
+static void scnTrip(const char *dir) {
+  truck.ambient = 15;
+  tripPowerOn();
+  page = PAGE_TRIP; fullRedraw();
+  long w0 = nvsWritesOf("trC");
+  runFor(5 * 60);
+  truck.force[P_COOLANT] = COOLANT_WARN_C + 3;              // engine warning
+  if (TRANS_SOURCE != TRANS_NONE) truck.force[P_TRANS] = TRANS_WARN_C + 4;
+  runFor(4 * 60);
+  truck.force.erase(P_COOLANT); truck.force.erase(P_TRANS);
+  runFor(14 * 60);                                         // the auto code check runs in here
+  drawTripPage(true);
+  if (strcmp(dir, ".")) { savePPM((std::string(dir) + "/trip_this.ppm").c_str()); }
+  tripExpect(tripCur.warnCount >= 1 && (tripCur.warnMask & TW_COOLANT), "trip: engine warning counted",
+         fmt("count %d mask 0x%02x", tripCur.warnCount, tripCur.warnMask));
+  if (TRANS_SOURCE != TRANS_NONE)
+    tripExpect((tripCur.warnMask & TW_TRANS) && tripCur.maxTrans >= TRANS_WARN_C, "trip: trans warning and max",
+           fmt("mask 0x%02x max %.0f", tripCur.warnMask, tripCur.maxTrans));
+  tripExpect(tripCur.maxCoolant >= COOLANT_WARN_C, "trip: hottest engine temp kept", fmt("max %.0f", tripCur.maxCoolant));
+  tripExpect(tripCur.codeCount >= 1 && std::string(tripCur.firstCode) == "P0420", "trip: codes found by the background check",
+         fmt("count %d first '%s'", tripCur.codeCount, tripCur.firstCode));
+  long w = nvsWritesOf("trC") - w0;
+  tripExpect(w > 0 && w < 80, "trip: saved at stops and warnings, not every second", fmt("%ld writes in 23 min", w));
+  // Power lost mid-trip: at the next power-on that trip is the last trip
+  TripSum was = tripCur;
+  tripPowerOn();
+  tripExpect(tripLastValid && tripLast.warnCount == was.warnCount && std::string(tripLast.firstCode) == "P0420" && tripLast.driveSec >= 60,
+         "trip: last trip survives a power loss", fmt("valid %d count %d code '%s' drive %u s", tripLastValid, tripLast.warnCount, tripLast.firstCode, tripLast.driveSec));
+  tripExpect(tripCur.warnCount == 0 && tripCur.codeCount == 0 && tripCur.driveSec == 0, "trip: new trip starts clean",
+         fmt("count %d codes %d drive %u", tripCur.warnCount, tripCur.codeCount, tripCur.driveSec));
+  // A clean trip, then key off with the dash still powered: it becomes the last trip
+  truck.codes03.clear();
+  runFor(22 * 60);
+  uint32_t drove = tripCur.driveSec; tripRefresh(); drove = tripCur.driveSec;
+  keyOff(); runFor(KEYOFF_AFTER_S + 120);
+  tripExpect(tripLastValid && tripLast.warnCount == 0 && tripLast.driveSec >= drove && tripLast.driveSec >= 60,
+         "trip: key off ends the trip while the dash stays on", fmt("last count %d drive %u (drove %u)", tripLast.warnCount, tripLast.driveSec, drove));
+  tripExpect(tripCur.driveSec == 0 && tripCur.warnCount == 0, "trip: parked time is not a trip", fmt("drive %u count %d", tripCur.driveSec, tripCur.warnCount));
+  keyOn(); recovers(KEYOFF_PROBE_S + 30, "key on after the trip");
+  page = PAGE_TRIP; fullRedraw(); runFor(60);
+  if (strcmp(dir, ".")) { savePPM((std::string(dir) + "/trip_both.ppm").c_str()); }
+  pass("trip: TRIP page draws through key off and on");
+  // Garbage in flash: wrong size or version is ignored, not shown
+  nvs.items["trL"] = { 'Y', std::vector<uint8_t>(5, 0xAB) };
+  tripPowerOn();
+  tripExpect(!tripLastValid, "trip: a bad saved record is ignored", "tripLastValid after a 5-byte record");
+}
+
 static void scnRender(const char *dir) {
   bootDash();
   keyOn();
@@ -889,8 +942,13 @@ static void scnRender(const char *dir) {
     odoM = 999999e3 * (e.mi ? 1.609344 : 1); savedOdoM = odoM; odoKnown = true; oilAtM = 0; heatSec = 99999 * 60;
     dtcCount = MAX_CODES; pendCount = MAX_CODES;
     for (int i = 0; i < MAX_CODES; i++) { dtcCodes[i] = "P3FFF"; pendCodes[i] = "U3FFF"; }
+    for (TripSum *t : { &tripCur, &tripLast }) {      // widest trip summary text
+      t->warnCount = 255; t->warnMask = 0x7F; t->codeCount = 255; strcpy(t->firstCode, "P3FFF");
+      t->driveSec = 999 * 3600; t->distM = 9999999; t->maxCoolant = t->maxTrans = 199;
+    }
+    tripDriveBaseMs = driveMs - 999 * 3600000UL; tripDistM = 9999999; tripLastValid = true;
     for (int pg = 0; pg < PAGE_COUNT; pg++) {
-      tapAt(nowS() + 0.1, pg * 64 + 32, 226);
+      tapAt(nowS() + 0.1, pg * (SCREEN_W / PAGE_COUNT) + (SCREEN_W / PAGE_COUNT) / 2, 226);
       runFor(25);                                     // trans/coolant need two agreeing out-of-range replies
       char p[600]; snprintf(p, sizeof p, "%s/%s_%s_p%d.ppm", dir, PROFILE_NAME_SHORT, e.name, pg);
       savePPM(p);
@@ -913,7 +971,7 @@ int main(int argc, char **argv) {
 #ifdef STRESS_ASAN
   __sanitizer_set_death_callback(onDeath);
 #endif
-  if (argc < 2) { fprintf(stderr, "usage: %s drive|fuzz|churn|touch|rollover|values|nvs|render [options]\n", argv[0]); return 2; }
+  if (argc < 2) { fprintf(stderr, "usage: %s drive|fuzz|churn|touch|rollover|values|nvs|render|parked|elmcrash|trip [options]\n", argv[0]); return 2; }
   std::string scn = argv[1];
   long n = -1; const char *out = ".";
   for (int i = 2; i < argc; i++) {
@@ -936,6 +994,7 @@ int main(int argc, char **argv) {
   else if (scn == "render") scnRender(out);
   else if (scn == "parked") scnParked();
   else if (scn == "elmcrash") scnElmCrash();
+  else if (scn == "trip") scnTrip(out);
   else { fprintf(stderr, "unknown scenario\n"); return 2; }
   if (scn == "drive") {
     nvsReport(drivingS / 3600);
