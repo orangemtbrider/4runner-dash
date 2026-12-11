@@ -42,6 +42,12 @@ static int      lastLate = 0;           // frames that took longer than one fram
 static uint32_t lastWorstMs = 0;        // slowest frame (decode + draw), ms
 static const int MAX_W = 320, MAX_ROWS = 16;
 // 4x4 ordered dither; must match BAYER in tools/bootvideo/render.py
+// BOOTVID_DITHER 0 (set in local_config.h) turns the dither off: some panels
+// (CYD batch with MAC 48:af:f3) show it as dots on flat colours. Pack those
+// videos with flat letters on 565 step centres at --quality 100 instead.
+#ifndef BOOTVID_DITHER
+#define BOOTVID_DITHER 1
+#endif
 static const uint8_t DITHER[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
 
 struct Src {
@@ -70,7 +76,11 @@ static UINT jpgOut(JDEC *jd, void *bitmap, JRECT *r) {
     int sy = s->oy + r->top + y;
     uint16_t *dst = s->rows + y * s->w + r->left;
     for (int x = 0; x < bw; x++, c += 3) {
+#if BOOTVID_DITHER
       uint8_t d = DITHER[((sy & 3) << 2) | ((s->ox + r->left + x) & 3)];
+#else
+      uint8_t d = 8;   // plain rounding
+#endif
       int R = c[0] + (d >> 1), G = c[1] + (d >> 2), B = c[2] + (d >> 1);
       if (R > 255) R = 255;
       if (G > 255) G = 255;
