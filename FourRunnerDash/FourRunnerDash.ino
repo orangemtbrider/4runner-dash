@@ -3787,10 +3787,12 @@ void bootAnimation() {
 // 4.6 s means the board kept up with the video's frame rate.
 static uint32_t bootVideoMs() { return millis(); }
 static void bootVideoIdle() { esp_task_wdt_reset(); delay(1); }
+static void bootVideoBacklight(float f) { setBacklight((int)(curBright * f + 0.5f)); }
 void bootVideo() {
   gfx->fillScreen(0x0000);
   uint32_t t0 = millis();
-  int frames = bootvid::play(BOOT_VIDEO, BOOT_VIDEO_BYTES, bootAnimPush, bootVideoMs, bootVideoIdle);
+  int frames = bootvid::play(BOOT_VIDEO, BOOT_VIDEO_BYTES, bootAnimPush, bootVideoMs, bootVideoIdle,
+                              bootVideoBacklight);
   uint32_t ms = millis() - t0;
   if (frames < 0) Serial.printf("Boot video skipped (%d)\n", frames);
   else Serial.printf("Boot video: %d frames in %lu ms (%.1f fps), late %d, slowest %lu ms\n", frames,
