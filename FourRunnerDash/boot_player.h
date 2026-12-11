@@ -11,6 +11,18 @@
 // RAM while it plays: about 14 KB, freed when it ends. Frames are paced to
 // the video's frame rate; if decoding is slower, the video simply runs a
 // little longer (no frame is skipped, because each frame builds on the last).
+// After a late frame the clock restarts from that frame, so the frames after
+// it keep their normal spacing instead of rushing to catch up (heavy fade-in
+// frames used to stall and then let the next few play back-to-back).
+// lastLate / lastWorstMs report how many frames ran late and the slowest one.
+//
+// Fade-in (HKV2 videos): a fade from black redraws the whole screen every frame,
+// and the ROM decoder manages only ~6-7 full-screen frames a second (154 ms
+// measured), so fades stutter. pack_frames.py --fade-in N stores the first N
+// frames brightened back to full (so only what moves, e.g. a truck rolling in,
+// is redrawn) plus each frame's original brightness (gain, 0-255). The player
+// sets the backlight to that gain as each frame goes up. Same look, far less
+// decoding. HKV2 = HKV1 header, u16 N, N gain bytes, then the frames.
 // ---------------------------------------------------------------------
 #pragma once
 #include <stdint.h>
@@ -23,10 +35,19 @@ namespace bootvid {
 typedef void     (*PushFn)(int x, int y, uint16_t *pix, int w, int h);
 typedef uint32_t (*MillisFn)();
 typedef void     (*IdleFn)();
+typedef void     (*BacklightFn)(float level);   // 0 = off .. 1 = the dash's normal brightness
 
 static const int POOL_BYTES = 4096;     // decoder working memory
+static int      lastLate = 0;           // frames that took longer than one frame time
+static uint32_t lastWorstMs = 0;        // slowest frame (decode + draw), ms
 static const int MAX_W = 320, MAX_ROWS = 16;
 // 4x4 ordered dither; must match BAYER in tools/bootvideo/render.py
+// BOOTVID_DITHER 0 (set in local_config.h) turns the dither off: some panels
+// (CYD batch with MAC 48:af:f3) show it as dots on flat colours. Pack those
+// videos with flat letters on 565 step centres at --quality 100 instead.
+#ifndef BOOTVID_DITHER
+#define BOOTVID_DITHER 1
+#endif
 static const uint8_t DITHER[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
 
 struct Src {
@@ -55,7 +76,11 @@ static UINT jpgOut(JDEC *jd, void *bitmap, JRECT *r) {
     int sy = s->oy + r->top + y;
     uint16_t *dst = s->rows + y * s->w + r->left;
     for (int x = 0; x < bw; x++, c += 3) {
+#if BOOTVID_DITHER
       uint8_t d = DITHER[((sy & 3) << 2) | ((s->ox + r->left + x) & 3)];
+#else
+      uint8_t d = 8;   // plain rounding
+#endif
       int R = c[0] + (d >> 1), G = c[1] + (d >> 2), B = c[2] + (d >> 1);
       if (R > 255) R = 255;
       if (G > 255) G = 255;
@@ -70,20 +95,41 @@ static UINT jpgOut(JDEC *jd, void *bitmap, JRECT *r) {
 static inline uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 static inline uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 
+// Backlight for a frame whose pixels were brightened from `gain` (0-255): the
+// backlight is linear light and pixel values are gamma-encoded, so ~gain^2.2.
+static inline float fadeLevel(uint8_t gain) {
+  float g = gain / 255.0f;
+  return g * g * (0.5f + 0.5f * g);   // ~g^2.2 without powf
+}
+
 // Play the video. Returns frames shown, -1 if memory is short or the data is
 // not a boot video (then nothing was drawn), -2 if the data is cut short.
-inline int play(const uint8_t *v, uint32_t len, PushFn push, MillisFn ms, IdleFn idle) {
-  if (len < 12 || memcmp(v, "HKV1", 4) != 0) return -1;
+inline int play(const uint8_t *v, uint32_t len, PushFn push, MillisFn ms, IdleFn idle,
+                BacklightFn bl = nullptr) {
+  if (len < 12) return -1;
+  bool v2 = memcmp(v, "HKV2", 4) == 0;
+  if (!v2 && memcmp(v, "HKV1", 4) != 0) return -1;
+  if (v2 && len < 14) return -1;
   int fps = rd16(v + 8), frames = rd16(v + 10);
-  if (rd16(v + 4) > MAX_W || fps < 1) return -1;
+  int fadeN = v2 ? rd16(v + 12) : 0;                    // frames with a stored gain
+  uint32_t hdr = v2 ? 14u + (uint32_t)fadeN : 12u;
+  if (hdr > len || rd16(v + 4) > MAX_W || fps < 1) return -1;
+  const uint8_t *gains = v + 14;
+  int fade = bl ? fadeN : 0;                            // no backlight control: frames play bright
   void *pool = malloc(POOL_BYTES);
   uint16_t *rows = (uint16_t *)malloc(sizeof(uint16_t) * MAX_W * MAX_ROWS);
   if (!pool || !rows) { free(pool); free(rows); return -1; }
-  uint32_t pos = 12, start = ms();
-  int shown = 0, result = 0;
+  if (fade > 0) bl(0);
+  uint32_t pos = hdr, start = ms();
+  int shown = 0, result = 0, base = 0;  // frame `base` is due at `start`
+  lastLate = 0; lastWorstMs = 0;
   for (int f = 0; f < frames && result == 0; f++) {
-    uint32_t due = start + (uint32_t)f * 1000u / (uint32_t)fps;
+    uint32_t due = start + (uint32_t)(f - base) * 1000u / (uint32_t)fps;
     while ((int32_t)(ms() - due) < 0) idle();
+    uint32_t t0 = ms();
+    if ((int32_t)(t0 - due) > 1000 / fps) {   // more than a frame behind: no catch-up burst
+      start = t0; base = f; lastLate++;
+    }
     if (pos + 2 > len) { result = -2; break; }
     int nr = rd16(v + pos); pos += 2;
     for (int i = 0; i < nr; i++) {
@@ -100,9 +146,15 @@ inline int play(const uint8_t *v, uint32_t len, PushFn push, MillisFn ms, IdleFn
       }
       pos += n;
     }
+    uint32_t took = ms() - t0;
+    if (took > lastWorstMs) lastWorstMs = took;
+    if (f < fade) bl(fadeLevel(gains[f]));          // this frame's brightness
+    else if (f == fade && fade > 0) bl(1);
+    if (f == 0 && fade > 0) { start = ms(); base = 0; }  // first picture drawn dark: start the clock
     shown++;
     idle();
   }
+  if (fade > 0) bl(1);                  // never leave the screen dark, even on bad data
   free(pool); free(rows);
   return result ? result : shown;
 }
