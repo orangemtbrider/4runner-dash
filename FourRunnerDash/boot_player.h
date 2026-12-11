@@ -18,10 +18,11 @@
 //
 // Fade-in (HKV2 videos): a fade from black redraws the whole screen every frame,
 // and the ROM decoder manages only ~6-7 full-screen frames a second (154 ms
-// measured), so fades stutter. pack_frames.py --fade-in N replaces the first N
-// frames with the finished picture and stores N in the header; the player draws
-// that picture with the backlight off, then raises the backlight over N frames.
-// Same look, almost no decoding.
+// measured), so fades stutter. pack_frames.py --fade-in N stores the first N
+// frames brightened back to full (so only what moves, e.g. a truck rolling in,
+// is redrawn) plus each frame's original brightness (gain, 0-255). The player
+// sets the backlight to that gain as each frame goes up. Same look, far less
+// decoding. HKV2 = HKV1 header, u16 N, N gain bytes, then the frames.
 // ---------------------------------------------------------------------
 #pragma once
 #include <stdint.h>
@@ -84,18 +85,15 @@ static UINT jpgOut(JDEC *jd, void *bitmap, JRECT *r) {
 static inline uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 static inline uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 
-// Play the video. Returns frames shown, -1 if memory is short or the data is
-// not a boot video (then nothing was drawn), -2 if the data is cut short.
-// Backlight level for a fade-in `t` of the way through (0..1): eased like the
-// rendered fades, then squared-ish because the backlight is linear light and
-// pixel values are gamma-encoded.
-static inline float fadeLevel(float t) {
-  if (t <= 0) return 0;
-  if (t >= 1) return 1;
-  float e = t * t * (3 - 2 * t);
-  return e * e * (0.5f + 0.5f * e);   // ~e^2.2 without powf
+// Backlight for a frame whose pixels were brightened from `gain` (0-255): the
+// backlight is linear light and pixel values are gamma-encoded, so ~gain^2.2.
+static inline float fadeLevel(uint8_t gain) {
+  float g = gain / 255.0f;
+  return g * g * (0.5f + 0.5f * g);   // ~g^2.2 without powf
 }
 
+// Play the video. Returns frames shown, -1 if memory is short or the data is
+// not a boot video (then nothing was drawn), -2 if the data is cut short.
 inline int play(const uint8_t *v, uint32_t len, PushFn push, MillisFn ms, IdleFn idle,
                 BacklightFn bl = nullptr) {
   if (len < 12) return -1;
@@ -103,27 +101,21 @@ inline int play(const uint8_t *v, uint32_t len, PushFn push, MillisFn ms, IdleFn
   if (!v2 && memcmp(v, "HKV1", 4) != 0) return -1;
   if (v2 && len < 14) return -1;
   int fps = rd16(v + 8), frames = rd16(v + 10);
-  int fade = (v2 && bl) ? rd16(v + 12) : 0;           // frames of backlight fade-in
-  if (rd16(v + 4) > MAX_W || fps < 1) return -1;
+  int fadeN = v2 ? rd16(v + 12) : 0;                    // frames with a stored gain
+  uint32_t hdr = v2 ? 14u + (uint32_t)fadeN : 12u;
+  if (hdr > len || rd16(v + 4) > MAX_W || fps < 1) return -1;
+  const uint8_t *gains = v + 14;
+  int fade = bl ? fadeN : 0;                            // no backlight control: frames play bright
   void *pool = malloc(POOL_BYTES);
   uint16_t *rows = (uint16_t *)malloc(sizeof(uint16_t) * MAX_W * MAX_ROWS);
   if (!pool || !rows) { free(pool); free(rows); return -1; }
-  uint32_t fadeMs = fade > 0 ? (uint32_t)fade * 1000u / (uint32_t)fps : 0, fadeStart = 0;
-  bool fading = false;
   if (fade > 0) bl(0);
-  uint32_t pos = v2 ? 14 : 12, start = ms();
+  uint32_t pos = hdr, start = ms();
   int shown = 0, result = 0, base = 0;  // frame `base` is due at `start`
   lastLate = 0; lastWorstMs = 0;
   for (int f = 0; f < frames && result == 0; f++) {
     uint32_t due = start + (uint32_t)(f - base) * 1000u / (uint32_t)fps;
-    while ((int32_t)(ms() - due) < 0) {
-      if (fading) {
-        uint32_t el = ms() - fadeStart;
-        bl(fadeLevel((float)el / (float)fadeMs));
-        if (el >= fadeMs) fading = false;
-      }
-      idle();
-    }
+    while ((int32_t)(ms() - due) < 0) idle();
     uint32_t t0 = ms();
     if ((int32_t)(t0 - due) > 1000 / fps) {   // more than a frame behind: no catch-up burst
       start = t0; base = f; lastLate++;
@@ -146,9 +138,9 @@ inline int play(const uint8_t *v, uint32_t len, PushFn push, MillisFn ms, IdleFn
     }
     uint32_t took = ms() - t0;
     if (took > lastWorstMs) lastWorstMs = took;
-    if (f == 0 && fade > 0) {           // first picture is up (still dark): start the fade
-      fadeStart = start = ms(); base = 0; fading = true;
-    }
+    if (f < fade) bl(fadeLevel(gains[f]));          // this frame's brightness
+    else if (f == fade && fade > 0) bl(1);
+    if (f == 0 && fade > 0) { start = ms(); base = 0; }  // first picture drawn dark: start the clock
     shown++;
     idle();
   }
