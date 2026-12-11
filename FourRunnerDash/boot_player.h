@@ -11,6 +11,10 @@
 // RAM while it plays: about 14 KB, freed when it ends. Frames are paced to
 // the video's frame rate; if decoding is slower, the video simply runs a
 // little longer (no frame is skipped, because each frame builds on the last).
+// After a late frame the clock restarts from that frame, so the frames after
+// it keep their normal spacing instead of rushing to catch up (heavy fade-in
+// frames used to stall and then let the next few play back-to-back).
+// lastLate / lastWorstMs report how many frames ran late and the slowest one.
 // ---------------------------------------------------------------------
 #pragma once
 #include <stdint.h>
@@ -25,6 +29,8 @@ typedef uint32_t (*MillisFn)();
 typedef void     (*IdleFn)();
 
 static const int POOL_BYTES = 4096;     // decoder working memory
+static int      lastLate = 0;           // frames that took longer than one frame time
+static uint32_t lastWorstMs = 0;        // slowest frame (decode + draw), ms
 static const int MAX_W = 320, MAX_ROWS = 16;
 // 4x4 ordered dither; must match BAYER in tools/bootvideo/render.py
 static const uint8_t DITHER[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
@@ -80,10 +86,15 @@ inline int play(const uint8_t *v, uint32_t len, PushFn push, MillisFn ms, IdleFn
   uint16_t *rows = (uint16_t *)malloc(sizeof(uint16_t) * MAX_W * MAX_ROWS);
   if (!pool || !rows) { free(pool); free(rows); return -1; }
   uint32_t pos = 12, start = ms();
-  int shown = 0, result = 0;
+  int shown = 0, result = 0, base = 0;  // frame `base` is due at `start`
+  lastLate = 0; lastWorstMs = 0;
   for (int f = 0; f < frames && result == 0; f++) {
-    uint32_t due = start + (uint32_t)f * 1000u / (uint32_t)fps;
+    uint32_t due = start + (uint32_t)(f - base) * 1000u / (uint32_t)fps;
     while ((int32_t)(ms() - due) < 0) idle();
+    uint32_t t0 = ms();
+    if ((int32_t)(t0 - due) > 1000 / fps) {   // more than a frame behind: no catch-up burst
+      start = t0; base = f; lastLate++;
+    }
     if (pos + 2 > len) { result = -2; break; }
     int nr = rd16(v + pos); pos += 2;
     for (int i = 0; i < nr; i++) {
@@ -100,6 +111,8 @@ inline int play(const uint8_t *v, uint32_t len, PushFn push, MillisFn ms, IdleFn
       }
       pos += n;
     }
+    uint32_t took = ms() - t0;
+    if (took > lastWorstMs) lastWorstMs = took;
     shown++;
     idle();
   }

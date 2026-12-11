@@ -3793,8 +3793,9 @@ void bootVideo() {
   int frames = bootvid::play(BOOT_VIDEO, BOOT_VIDEO_BYTES, bootAnimPush, bootVideoMs, bootVideoIdle);
   uint32_t ms = millis() - t0;
   if (frames < 0) Serial.printf("Boot video skipped (%d)\n", frames);
-  else Serial.printf("Boot video: %d frames in %lu ms (%.1f fps)\n", frames, (unsigned long)ms,
-                     ms ? frames * 1000.0f / ms : 0.0f);
+  else Serial.printf("Boot video: %d frames in %lu ms (%.1f fps), late %d, slowest %lu ms\n", frames,
+                     (unsigned long)ms, ms ? frames * 1000.0f / ms : 0.0f,
+                     bootvid::lastLate, (unsigned long)bootvid::lastWorstMs);
 }
 #endif
 
